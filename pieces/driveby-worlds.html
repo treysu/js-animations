@@ -1175,7 +1175,8 @@ function frame(now) {
   drawMotes();
   if (bolt.a > 0) { c.fillStyle = `rgba(220,230,255,${bolt.a * .08})`; c.fillRect(0, 0, W, H); }
   c.save(); c.globalCompositeOperation = 'overlay'; c.globalAlpha = .07; c.fillStyle = grain;
-  const ox = paused ? 0 : random() * 128, oy = paused ? 0 : random() * 128; // still grain when paused c.translate(ox, oy); c.fillRect(-ox, -oy, W, H); c.restore();
+  const ox = paused ? 0 : random() * 128, oy = paused ? 0 : random() * 128; // grain holds still when paused
+  c.translate(ox, oy); c.fillRect(-ox, -oy, W, H); c.restore();
   c.fillStyle = vignette; c.fillRect(0, 0, W, H);
   if (fade > 0) { // crossfade from a snapshot of the previous theme
     c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = fade; c.drawImage(snap, 0, 0, cv.width, cv.height); c.restore();
