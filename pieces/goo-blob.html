@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Goo Blob
+category: loader
+tag: micro-loader
+desc: Three circles animated via transform only, merged into an organic morphing blob by an SVG goo filter.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Goo Blob</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0a12; display: flex; align-items: center; justify-content: center; }
+  .blob-wrap { position: relative; width: 80px; height: 80px; filter: url(#goo); }
+  .blob {
+    position: absolute; top: 50%; left: 50%;
+    width: 34px; height: 34px; border-radius: 50%;
+    background: #c084fc;
+    transform: translate(-50%, -50%);
+    animation: drift 6s ease-in-out infinite;
+  }
+  /* Negative delays start each circle at a different point in the same 6s
+     cycle -- three-way phase offset without three separate keyframe sets. */
+  .blob:nth-child(1) { animation-delay: 0s; }
+  .blob:nth-child(2) { animation-delay: -2s; }
+  .blob:nth-child(3) { animation-delay: -4s; }
+
+  @keyframes drift {
+    0%, 100% { transform: translate(-50%, -50%) translate(0, 0) scale(1); }
+    33%      { transform: translate(-50%, -50%) translate(14px, -10px) scale(0.8); }
+    66%      { transform: translate(-50%, -50%) translate(-12px, 10px) scale(1.15); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .blob { animation-play-state: paused; }
+  }
+</style>
+</head>
+<body>
+  <!-- Blur + contrast-boost merges the three circles into one organic
+       shape as they approach -- the "goo" effect -- while each circle
+       itself only ever animates transform (GPU-friendly, no layout/paint
+       cost from animating border-radius directly). -->
+  <svg width="0" height="0">
+    <filter id="goo">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="6" result="blur"/>
+      <feColorMatrix in="blur" mode="matrix"
+        values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -9" result="goo"/>
+    </filter>
+  </svg>
+  <div class="blob-wrap">
+    <div class="blob"></div>
+    <div class="blob"></div>
+    <div class="blob"></div>
+  </div>
+</body>
+</html>

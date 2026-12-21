@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Marquee Tags
+category: scroller
+tag: marquee
+desc: A row of pill tags drifting right-to-left, pure CSS translateX loop. Pauses on hover.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Tag Marquee</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0b12; display: flex; align-items: center; overflow: hidden; }
+  .marquee {
+    width: 100%; overflow: hidden;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+  }
+  .track { display: flex; width: max-content; animation: scroll 28s linear infinite; }
+  .marquee:hover .track { animation-play-state: paused; }
+  .tag {
+    flex: 0 0 auto; margin: 0 10px; padding: 8px 18px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #8b93a7; font: 14px/1.4 system-ui, sans-serif; white-space: nowrap;
+  }
+
+  /* Content is duplicated exactly once in JS below, so translating exactly
+     -50% lands the second copy where the first started -- the whole
+     seamless-loop trick, no JS animation logic needed. */
+  @keyframes scroll {
+    from { transform: translateX(0); }
+    to   { transform: translateX(-50%); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .track { animation-play-state: paused; }
+  }
+</style>
+</head>
+<body>
+  <div class="marquee"><div class="track" id="track"></div></div>
+  <script>
+    const tags = [
+      'vanilla-js', 'gpu-friendly', 'no-build', 'seamless-loop', 'ambient',
+      '60fps', 'canvas', 'prefers-reduced-motion', 'self-contained', 'calm',
+    ];
+    const track = document.getElementById('track');
+    for (let i = 0; i < 2; i++) {
+      for (const t of tags) {
+        const el = document.createElement('span');
+        el.className = 'tag';
+        el.textContent = t;
+        track.appendChild(el);
+      }
+    }
+  </script>
+</body>
+</html>

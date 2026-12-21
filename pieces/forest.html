@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Forest Fog
+category: screensaver
+tag: generative
+desc: Parallax pine layers with pixel-locked baselines and a single wavy fog band drifting behind the trees.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Forest Fog</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    #bg-canvas {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <h1 style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Forest Fog: an animated parallax pine forest with drifting fog</h1>
+  <canvas id="bg-canvas" aria-hidden="true"></canvas>
+
+  <script>
+    /* Built on the drive-by scroller pattern — see ../DRIVEBY-TEMPLATE.html
+       for a blank starting point and notes on each SCENE field. */
+    (() => {
+      'use strict';
+
+      // ============================================================
+      // SCENE — the part that's specific to this piece. To make a new
+      // scene, copy DRIVEBY-TEMPLATE.html and only touch this section
+      // plus your own draw function(s).
+      // ============================================================
+      const SCENE = {
+        sky: { top: '#1f2a2f', bottom: '#182126' },
+        itemRange: [-80, 80], // world index range shared by all layers
+        layers: [
+          { color: '#223238', spread:  80, height: [55,  90], scale: 0.80, speed:  5, baseYFrac: 0.77, salt: 303, draw: drawTree, ground: true }, // back/small
+          { color: '#1b2a2f', spread: 110, height: [70, 110], scale: 0.90, speed:  9, baseYFrac: 0.80, salt: 202, draw: drawTree, ground: true }, // mid/medium
+          { color: '#142125', spread: 140, height: [90, 140], scale: 1.00, speed: 12, baseYFrac: 0.86, salt: 101, draw: drawTree, ground: true }, // front/large
+        ],
+        atmosphere: [
+          { phase: Math.random() * Math.PI * 2, speed: 0.3, wind: 8, freq: 1.1, alpha: 0.10,
+            yCenterFrac: 0.78, thicknessFrac: 0.18, ampTopFrac: 0.04, ampBottomFrac: 0.05 },
+        ],
+      };
+
+      function drawTree(ctx, x, baseY, h, color) {
+        ctx.fillStyle = color;
+        const trunkW = Math.max(2, h * 0.06);
+        ctx.fillRect(x - trunkW / 2, baseY - h * 0.18, trunkW, h * 0.18);
+        const levels = 3;
+        for (let i = 0; i < levels; i++) {
+          const levelH = h * (0.28 + i * 0.18);
+          const topY   = baseY - h + i * h * 0.22;
+          const halfW  = levelH * 0.6;
+          ctx.beginPath();
+          ctx.moveTo(x, topY);
+          ctx.lineTo(x - halfW, topY + levelH);
+          ctx.lineTo(x + halfW, topY + levelH);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // ============================================================
+      // ENGINE — generic driver for any drive-by scene. Shouldn't need
+      // to change when adding a new scene; edit SCENE above instead.
+      // ============================================================
+      const canvas = document.getElementById('bg-canvas');
+      const ctx = canvas.getContext('2d');
+      const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1)); // frozen for the session
+
+      function mulberry32(seed) {
+        return function () {
+          seed = (seed + 0x6D2B79F5) | 0;
+          let t = seed;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+      function seeded(index, salt) {
+        let h = (index * 374761393 + salt * 668265263) | 0;
+        h ^= h >>> 13; h = (h * 1274126177) | 0;
+        return mulberry32(h >>> 0)();
+      }
+
+      let W = 0, H = 0;
+
+      function buildLayerItems() {
+        const [iStart, iEnd] = SCENE.itemRange;
+        for (const layer of SCENE.layers) {
+          const items = [];
+          for (let i = iStart; i <= iEnd; i++) {
+            const jx = (seeded(i, layer.salt) - 0.5) * 36; // ±18px jitter
+            const r  = seeded(i * 7, layer.salt + 17);
+            const h  = (layer.height[0] + r * (layer.height[1] - layer.height[0])) * layer.scale;
+            items.push({ x: i * layer.spread + jx, h });
+          }
+          layer.items = items;
+          layer.worldWidth = (iEnd - iStart + 1) * layer.spread;
+          layer.offset = 0;
+        }
+      }
+
+      let lastW = -1, lastH = -1, resizeTimer = null;
+
+      function doResize(force) {
+        const newW = Math.floor(window.innerWidth);
+        const newH = Math.floor(window.innerHeight);
+        if (!force && Math.abs(newW - lastW) === 0 && Math.abs(newH - lastH) < 4) return; // ignore micro jiggles
+        lastW = newW; lastH = newH; W = newW; H = newH;
+
+        canvas.width  = W * DPR;
+        canvas.height = H * DPR;
+        canvas.style.width  = W + 'px';
+        canvas.style.height = H + 'px';
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+        for (const layer of SCENE.layers) layer.baseY = Math.round(H * layer.baseYFrac);
+        for (const band of SCENE.atmosphere) {
+          band.y          = Math.round(H * band.yCenterFrac);
+          band.thickness   = Math.round(H * band.thicknessFrac);
+          band.ampTop      = Math.round(H * band.ampTopFrac);
+          band.ampBottom   = Math.round(H * band.ampBottomFrac);
+        }
+      }
+
+      window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => doResize(false), 50);
+      });
+
+      function drawSky() {
+        const g = ctx.createLinearGradient(0, 0, 0, H);
+        g.addColorStop(0, SCENE.sky.top);
+        g.addColorStop(1, SCENE.sky.bottom);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      function drawLayers(dt) {
+        for (const layer of SCENE.layers) {
+          layer.offset = (layer.offset + layer.speed * dt) % layer.worldWidth;
+          const shift = -layer.offset;
+          for (const item of layer.items) {
+            let x = item.x + shift;
+            while (x > W + layer.spread) x -= layer.worldWidth;
+            while (x < -2 * layer.spread) x += layer.worldWidth;
+            layer.draw(ctx, x, layer.baseY, item.h, layer.color);
+          }
+          if (layer.ground) {
+            ctx.fillStyle = layer.color;
+            ctx.fillRect(0, layer.baseY, W, 3);
+          }
+        }
+      }
+
+      function drawAtmosphere(dt) {
+        const t = performance.now() / 1000;
+        for (const band of SCENE.atmosphere) {
+          band.phase += band.speed * dt;
+          ctx.save();
+          ctx.globalCompositeOperation = 'screen';
+          const xStep = 24;
+          const windShift = (t * band.wind) % (W + 200);
+          const halfT = band.thickness / 2;
+          const k = (Math.PI * 2 * band.freq) / W;
+          ctx.beginPath();
+          for (let x = -100; x <= W + 100; x += xStep) {
+            const yTop = band.y - halfT + Math.sin(k * (x + windShift) + band.phase) * band.ampTop;
+            x === -100 ? ctx.moveTo(x, yTop) : ctx.lineTo(x, yTop);
+          }
+          for (let x = W + 100; x >= -100; x -= xStep) {
+            const yBot = band.y + halfT + Math.sin(k * (x + windShift) + band.phase + Math.PI * 0.35) * band.ampBottom;
+            ctx.lineTo(x, yBot);
+          }
+          ctx.closePath();
+          const g = ctx.createLinearGradient(0, band.y - halfT - band.ampTop, 0, band.y + halfT + band.ampBottom);
+          g.addColorStop(0.00, 'rgba(255,255,255,0.00)');
+          g.addColorStop(0.20, `rgba(255,255,255,${band.alpha * 0.4})`);
+          g.addColorStop(0.50, `rgba(255,255,255,${band.alpha})`);
+          g.addColorStop(0.80, `rgba(255,255,255,${band.alpha * 0.4})`);
+          g.addColorStop(1.00, 'rgba(255,255,255,0.00)');
+          ctx.fillStyle = g;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // Prevent duplicate loops (in case script is injected twice)
+      if (window.__DRIVEBY_ANIMATING) return;
+      window.__DRIVEBY_ANIMATING = true;
+      // Reduced motion: draw one still frame (and redraw it on resize) instead of looping.
+      const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let running = !reduceMotion;
+
+      document.addEventListener('visibilitychange', () => {
+        running = !document.hidden && !reduceMotion;
+        if (running) requestAnimationFrame(frame);
+      });
+
+      function drawStill() { drawSky(); drawLayers(0); drawAtmosphere(0); }
+      if (reduceMotion) window.addEventListener('resize', () => setTimeout(drawStill, 60));
+
+      let lastTs = 0;
+
+      function frame(ts) {
+        if (!running) return;
+        if (!lastTs) lastTs = ts;
+        const dt = Math.min(0.05, (ts - lastTs) / 1000);
+        lastTs = ts;
+        drawSky();
+        drawLayers(dt);
+        drawAtmosphere(dt);
+        requestAnimationFrame(frame);
+      }
+
+      // init
+      buildLayerItems();
+      doResize(true);
+      if (reduceMotion) drawStill(); else requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>

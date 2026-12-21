@@ -1,0 +1,1249 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Drive-By Worlds
+category: screensaver
+tag: generative
+desc: Side-window parallax drive through 20 swappable worlds (desert, jungle, fairy land, neon city, the deep sea...) built from tiny silhouette sprites and palette configs.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Drive-By Worlds</title>
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #000; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: pointer; }
+  .ui { opacity: 0; transition: opacity .6s; }
+  .ui.on { opacity: 1; }
+  #hud {
+    position: fixed; left: 20px; top: 16px; pointer-events: none; color: #fff;
+    font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .05em; text-shadow: 0 1px 4px #000a;
+  }
+  #hud b { display: block; font-size: 17px; font-weight: 600; letter-spacing: .1em; }
+  #picker {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+    display: flex; gap: 8px; padding: 9px; max-width: calc(100vw - 40px); box-sizing: border-box;
+    overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: none;
+    background: rgba(8, 8, 14, .45); backdrop-filter: blur(12px); border-radius: 16px;
+  }
+  #picker::-webkit-scrollbar { display: none; }
+  #picker button {
+    flex: 0 0 auto; width: 86px; padding: 0; border: 2px solid transparent; border-radius: 10px; overflow: hidden;
+    background: none; cursor: pointer; scroll-snap-align: center; color: #fff; transition: transform .15s, border-color .15s;
+    font: 10px/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .03em;
+  }
+  #picker button:hover { transform: translateY(-3px); }
+  #picker button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .ui:focus-within { opacity: 1; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  @media (prefers-reduced-motion: reduce) { .ui, #picker button { transition: none; } #picker button:hover { transform: none; } }
+  #picker button.cur { border-color: #fff; }
+  #picker i { display: block; height: 50px; }
+  #picker span { display: block; padding: 5px 6px; background: rgba(0, 0, 0, .45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #picker .tour i { display: grid; place-items: center; font-style: normal; font-size: 20px; background: rgba(255,255,255,.08); }
+  #picker .tour.cur i { background: rgba(255,255,255,.25); }
+  @media (max-width: 520px) { #hud { display: none; } #picker button { width: 64px; } #picker i { height: 36px; } }
+</style>
+</head>
+<body>
+<h1 class="sr-only">Drive-By Worlds</h1>
+<p class="sr-only">An animated parallax landscape seen from a car window. Use the world picker below to change scenes. Keys: left and right arrows change world, up and down change speed, space pauses, T toggles the tour.</p>
+<canvas id="c" aria-hidden="true"></canvas>
+<div id="hud" class="ui" role="status" aria-live="polite"></div>
+<nav id="picker" class="ui" aria-label="Choose a world"></nav>
+<script>
+/*
+  DRIVE-BY WORLDS: a themeable side-window parallax scroller.
+
+  Everything scene-specific lives in THEMES (palette + layers + actors) and
+  SPRITES (tiny silhouette draw functions). The engine at the bottom never
+  needs touching. New world: copy a theme, change the colors, swap the
+  sprite names in `items`, done. It shows up in the picker automatically.
+
+  THEME fields (all optional except sky/near/far/layers)
+    name, sub        picker label + subtitle
+    sky[]            gradient stops, top -> horizon
+    horizon          fraction of height where the sky gradient ends (.6)
+    suns[]           {x,y,r (fractions), color, glow, glowR, bands?, ring?}
+    near / far       silhouette color at depth 0 (foreground) and 1 (horizon).
+                     Every layer is tinted between these by depth, which gives
+                     atmospheric perspective for free.
+    haze             mist color (per-layer `mist` alpha)
+    rim              rim-light stroke on ridgelines
+    accent           glow color for lit things (windows, mushrooms, lava...)
+    lights           true = buildings/trains show lit windows
+    stars            0..1 star opacity
+    aurora[]         colors of northern-lights ribbons
+    rays             color of underwater-style light shafts from the top
+    lightning        true = random lightning strikes
+    speed            car speed in px/s at depth 0 (scaled to screen height)
+    layers[]         back -> front. {depth, y, ridge:{amp,scale,steps?,sharp?},
+                     items:{sprite: weight | [weight, sizeMul]}, gap, density,
+                     jitter, size:[min,max], mist, wires, ground:false, color,
+                     water (glint band height), grid (neon floor),
+                     sky:true + yr:[a,b] for floating things like clouds}
+    actors[]         things with their own motion: {kind, layer, pace (fraction
+                     of car speed they travel at; >1 overtakes, <0 oncoming),
+                     or v (fixed screen px/s), y:[a,b] to fly instead of walk,
+                     dy:[a,b] offset below ground, every:[min,max] seconds,
+                     herd:[min,max], size:[min,max], spacing, w (offscreen margin)}
+    motes            particles: {n, color (or array), size, alpha, y, glow, blink,
+                     wind, fall (px/s, negative rises), shape: dot|leaf|rain|bubble}
+
+  Keys: <- -> theme · up/down speed · space pause · T tour · click = next
+  URL:  ?theme=coast   ?tour=1   ?t=40 (fast-forward the sim, for screenshots)
+  Console: DRIVEBY.THEMES / DRIVEBY.SPRITES / DRIVEBY.set('jungle')
+*/
+(() => {
+'use strict';
+const { sin, cos, abs, floor, min, max, PI, random } = Math;
+const TAU = PI * 2;
+
+/* ================================================================ SPRITES
+   Signature: (x, groundY, size, r, t). Fill/stroke are preset to the
+   layer's color; r is a stable 0..1 random per item, t is time in s.
+   Return anchor points to have `wires: true` layers string lines between. */
+let c, T, u = 1; // ctx, active theme, unit scale (assigned by engine)
+
+const SPRITES = {
+  // ---------------------------------------------------------- landforms
+  mesa(x, y, s, r) {
+    const w = s * (1.2 + r * 1.6);
+    poly([[x - w * .9, y], [x - w * .55, y - s * .55], [x - w * .48, y - s], [x + w * (.25 + fr(r, 1) * .2), y - s],
+          [x + w * .42, y - s * .6], [x + w * .9, y]]);
+  },
+  butte(x, y, s, r) {
+    const w = s * .45, h = s * (1.1 + r * .5);
+    poly([[x - w * 1.7, y], [x - w * .9, y - h * .45], [x - w * .6, y - h], [x + w * .55, y - h], [x + w * .8, y - h * .5], [x + w * 1.8, y]]);
+  },
+  spire(x, y, s, r) {
+    const h = s * (1 + r * .6);
+    poly([[x - s * .5, y], [x - s * .14, y - h * .5], [x - s * .1, y - h], [x + s * .08, y - h], [x + s * .14, y - h * .45], [x + s * .5, y]]);
+  },
+  rock(x, y, s, r) {
+    c.beginPath(); c.ellipse(x, y + s * .15, s, s * (.5 + r * .35), 0, PI, TAU); c.fill();
+    if (r > .5) { c.beginPath(); c.ellipse(x + s * .9, y + s * .1, s * .5, s * .35, 0, PI, TAU); c.fill(); }
+  },
+  wall(x, y, s, r) { for (let k = 0; k < 6; k++) blob(x + (k - 2.5) * s * .34, y - s * .16, s * (.2 + fr(r, k) * .05), s * .18); },
+  volcano(x, y, s, r, t) {
+    poly([[x - s * 1.8, y], [x - s * .9, y - s * .55], [x - s * .22, y - s], [x + s * .22, y - s], [x + s * .9, y - s * .5], [x + s * 1.8, y]]);
+    withStyle(T.accent, 1, () => {
+      for (let k = 0; k < 3; k++) { // lava streaks
+        c.globalAlpha = .55 + .3 * sin(t * 3 + k); c.lineWidth = s * .025;
+        const d = (k - 1) * .5;
+        line([[x + d * s * .3, y - s], [x + d * s * .55, y - s * .7], [x + d * s * .5 + s * .05, y - s * .45], [x + d * s * .9, y - s * .2]]);
+      }
+      glow(x, y - s, s * .12, .8 + .2 * sin(t * 5));
+    });
+    withStyle(T.near, 1, () => {
+      for (let j = 0; j < 10; j++) {
+        const f = (t * .08 + j / 10) % 1;
+        c.globalAlpha = (1 - f) * .35;
+        blob(x - f * s * 1.6 + sin(f * 5 + j) * s * .1, y - s * 1.05 - f * s * 1.4, s * (.12 + f * .5));
+      }
+    });
+  },
+
+  // ---------------------------------------------------------- desert flora
+  saguaro(x, y, s, r) {
+    const w = s * .14;
+    c.lineWidth = w; line([[x, y + 2], [x, y - s]]);
+    c.lineWidth = w * .8;
+    const n = r < .2 ? 0 : r < .5 ? 1 : r < .85 ? 2 : 3;
+    for (let k = 0; k < n; k++) {
+      const d = (k + (r > .6)) % 2 ? 1 : -1, ay = y - s * (.3 + .25 * fr(r, k));
+      const reach = s * (.15 + .08 * fr(r, k + 3)), up = s * (.2 + .2 * fr(r, k + 6));
+      c.beginPath(); c.moveTo(x, ay);
+      c.quadraticCurveTo(x + d * reach, ay, x + d * reach, ay - reach * .6);
+      c.lineTo(x + d * reach, ay - up); c.stroke();
+    }
+  },
+  pear(x, y, s, r) { // prickly pear
+    const P = [[0, -.28, 0], [-.3, -.32, -.5], [.3, -.36, .45], [-.12, -.72, -.25], [.2, -.76, .3]];
+    for (let k = 0; k < 3 + (r * 3 | 0); k++) blob(x + P[k][0] * s, y + P[k][1] * s, s * .2, s * .29, P[k][2]);
+  },
+  joshua(x, y, s, r) { branch(x, y + 2, -PI / 2 + (r - .5) * .3, s * .4, 3, r, true); },
+  deadtree(x, y, s, r) { branch(x, y + 2, -PI / 2 + (r - .5) * .3, s * .38, 4, r, false); },
+  bush(x, y, s, r) {
+    for (let k = 0; k < 5; k++) { const f = fr(r, k); blob(x + (k - 2) * s * .3, y - s * (.2 + f * .2), s * (.28 + f * .2), s * (.22 + f * .14)); }
+  },
+  acacia(x, y, s, r) {
+    const lx = (r - .5) * s * .2;
+    c.lineWidth = s * .05; line([[x, y + 2], [x + lx, y - s * .62]]);
+    c.lineWidth = s * .035; line([[x + lx * .5, y - s * .35], [x + s * .28, y - s * .66]]);
+    blob(x + lx, y - s * .7, s * (.5 + r * .2), s * .1); blob(x + s * .15, y - s * .76, s * .32, s * .08);
+  },
+
+  // ---------------------------------------------------------- trees + plants
+  pine(x, y, s, r) {
+    const n = 3 + (r * 3 | 0), w = s * (.2 + fr(r, 1) * .1);
+    c.beginPath();
+    for (let k = 0; k < n; k++) {
+      const f = k / n, by = y - s * .1 - f * s * .72, bw = w * (1 - f * .7);
+      c.moveTo(x - bw, by); c.lineTo(x, by - s * .5 * (1 - f * .4)); c.lineTo(x + bw, by);
+    }
+    c.fill(); c.lineWidth = s * .04; line([[x, y + 2], [x, y - s * .15]]);
+  },
+  tree(x, y, s, r, t) {
+    const sw = sin(t * .9 + r * 9) * s * .015;
+    c.lineWidth = s * .06; line([[x, y + 2], [x + sw, y - s * .5]]);
+    for (let k = 0; k < 5; k++) blob(x + sw + (fr(r, k) - .5) * s * .5, y - s * (.55 + fr(r, k + 2) * .3), s * (.18 + fr(r, k + 4) * .12));
+  },
+  cherry(x, y, s, r, t) { // wide, flat-topped blossom tree
+    const sw = sin(t * .7 + r * 9) * s * .01;
+    c.lineWidth = s * .05; line([[x, y + 2], [x + s * .05, y - s * .3], [x - s * .15, y - s * .55]]); line([[x + s * .05, y - s * .3], [x + s * .25, y - s * .5]]);
+    for (let k = 0; k < 7; k++) blob(x + sw + (fr(r, k) - .5) * s * .9, y - s * (.5 + fr(r, k + 2) * .22), s * (.13 + fr(r, k + 4) * .08), s * (.1 + fr(r, k + 5) * .06));
+  },
+  cypress(x, y, s, r) { c.lineWidth = s * .03; line([[x, y + 2], [x, y - s * .1]]); blob(x, y - s * .52, s * (.08 + r * .03), s * .46); },
+  palm(x, y, s, r, t) {
+    const tx = x + (r - .5) * s * .6, ty = y - s;
+    c.lineWidth = s * .05; c.beginPath(); c.moveTo(x, y + 2); c.quadraticCurveTo(x, y - s * .6, tx, ty); c.stroke();
+    c.lineWidth = s * .035;
+    for (let k = 0; k < 7; k++) {
+      const a = -PI / 2 + (k - 3) * .62 + sin(t * 1.3 + r * 9 + k) * .07, L = s * (.32 + fr(r, k) * .15);
+      c.beginPath(); c.moveTo(tx, ty);
+      c.quadraticCurveTo(tx + cos(a) * L * .7, ty + sin(a) * L * .7 - L * .2, tx + cos(a) * L, ty + sin(a) * L * .3 + L * .35);
+      c.stroke();
+    }
+  },
+  leafy(x, y, s, r, t) {
+    for (let k = 0; k < 6; k++) {
+      const a = -PI * (.12 + k * .15) + sin(t + r * 9 + k) * .05, L = s * (.4 + fr(r, k) * .2);
+      blob(x + cos(a) * L * .55, y + sin(a) * L * .55, L * .5, L * .17, a);
+    }
+  },
+  fern(x, y, s, r, t) {
+    c.lineWidth = max(1, s * .05); c.beginPath();
+    for (let k = 0; k < 7; k++) {
+      const d = (k - 3) / 3, sw = sin(t * 1.4 + x * .003 + k) * s * .05, h = s * (.6 + fr(r, k) * .4);
+      c.moveTo(x, y + 2); c.quadraticCurveTo(x + d * s * .25, y - h, x + d * s * .7 + sw, y - h * (.55 - abs(d) * .3));
+    }
+    c.stroke();
+  },
+  grass(x, y, s, r, t) {
+    c.lineWidth = max(1, s * .04); c.beginPath();
+    for (let k = 0; k < 7; k++) {
+      const bx = x + (k - 3) * s * .09, h = s * (.5 + fr(r, k) * .5), sw = sin(t * 1.7 + x * .004 + k) * s * .08 + (k - 3) * s * .07;
+      c.moveTo(bx, y + 3); c.quadraticCurveTo(bx, y - h * .6, bx + sw * 2, y - h);
+    }
+    c.stroke();
+  },
+  wheat(x, y, s, r, t) {
+    c.lineWidth = max(1, s * .025);
+    for (let k = 0; k < 9; k++) {
+      const bx = x + (k - 4) * s * .07, sw = sin(t * 1.6 + x * .004 + k * .3) * s * .1, h = s * (.75 + fr(r, k) * .25);
+      c.beginPath(); c.moveTo(bx, y + 2); c.quadraticCurveTo(bx, y - h * .5, bx + sw, y - h); c.stroke();
+      blob(bx + sw, y - h - s * .06, s * .025, s * .08, sw / s);
+    }
+  },
+  hay(x, y, s, r) { blob(x, y - s * .42, s * .5, s * .42); if (r > .5) blob(x + s * .7, y - s * .35, s * .42, s * .35); },
+
+  // ---------------------------------------------------------- underwater
+  kelp(x, y, s, r, t) {
+    c.lineWidth = max(1.5, s * .03); c.beginPath(); c.moveTo(x, y + 2);
+    const P = [];
+    for (let k = 1; k <= 10; k++) { const f = k / 10, p = [x + sin(t * 1.1 + f * 3 + r * 9) * s * .14 * f, y - f * s]; c.lineTo(p[0], p[1]); P.push(p); }
+    c.stroke();
+    P.forEach(([px, py], k) => k % 2 && blob(px + (k % 4 ? 1 : -1) * s * .05, py, s * .06, s * .022, k % 4 ? .5 : -.5));
+  },
+  coral(x, y, s, r, t) {
+    c.lineWidth = max(1, s * .05); c.beginPath();
+    const tips = [];
+    for (let k = 0; k < 7; k++) {
+      const a = -PI * (.15 + k * .7 / 6) + sin(t * .8 + k + r * 9) * .04, L = s * (.5 + fr(r, k) * .5);
+      const tx = x + cos(a) * L * .6, ty = y + sin(a) * L;
+      c.moveTo(x, y + 2); c.quadraticCurveTo(x + cos(a) * L * .3, y + sin(a) * L * .7, tx, ty); tips.push([tx, ty]);
+    }
+    c.stroke(); tips.forEach(([a, b]) => blob(a, b, s * .05));
+  },
+  fish(x, y, s, r, t) { // faces left
+    const w = sin(t * 9 + r * 20) * s * .12;
+    blob(x, y, s * .5, s * .2);
+    poly([[x + s * .4, y], [x + s * .78, y - s * .26 + w], [x + s * .7, y + w * .5], [x + s * .78, y + s * .26 + w]]);
+  },
+  jelly(x, y, s, r, t) {
+    const p = sin(t * 2 + r * 9), w = s * (.5 + p * .06);
+    y += sin(t * .5 + r * 5) * s * .4;
+    c.beginPath(); c.ellipse(x, y, w, s * (.4 - p * .05), 0, PI, TAU); c.fill();
+    c.lineWidth = max(1, s * .03);
+    for (let k = 0; k < 5; k++) {
+      const tx = x + (k - 2) * w * .35;
+      c.beginPath(); c.moveTo(tx, y);
+      for (let j = 1; j <= 5; j++) c.lineTo(tx + sin(t * 2 + j + k) * s * .08, y + j * s * .22);
+      c.stroke();
+    }
+    glow(x, y - s * .15, s * .1, .5 + .3 * p);
+  },
+
+  // ---------------------------------------------------------- buildings + structures
+  pole(x, y, s) { // telephone pole -> returns wire anchors
+    c.lineWidth = s * .022; line([[x, y], [x, y - s]]);
+    c.lineWidth = s * .018; line([[x - s * .13, y - s * .93], [x + s * .13, y - s * .93]]);
+    return [[x - s * .11, y - s * .93], [x + s * .11, y - s * .93], [x, y - s * .8]];
+  },
+  post(x, y, s) { c.lineWidth = s * .07; line([[x, y + 2], [x + s * .03, y - s]]); return [[x, y - s * .85], [x, y - s * .5]]; },
+  lamp(x, y, s, r, t) {
+    c.lineWidth = s * .03; c.beginPath(); c.moveTo(x, y + 2); c.lineTo(x, y - s * .9); c.quadraticCurveTo(x, y - s, x + s * .16, y - s); c.stroke();
+    withStyle(T.accent, .07, () => poly([[x + s * .14, y - s * .97], [x + s * .5, y], [x - s * .2, y]]));
+    glow(x + s * .17, y - s * .97, s * .025, 1);
+  },
+  tower(x, y, s, r, t) {
+    const w = s * (.22 + fr(r, 1) * .3), top = y - s;
+    rect(x - w / 2, top, w, s + 2);
+    if (r > .7) { c.lineWidth = max(1, s * .012); line([[x, top], [x, top - s * .18]]); }
+    else if (r < .25) rect(x - w * .3, top - s * .06, w * .6, s * .07);
+    const cell = max(4 * u, s * .045);
+    if (cell > 4) windows(x - w / 2, top + cell, w, s - cell * 2, cell, r, t);
+    if (r > .7) withStyle('#ff3b3b', sin(t * 3 + r * 9) > .5 ? 1 : .15, () => blob(x, top - s * .18, max(1.2, s * .008)));
+  },
+  barn(x, y, s, r) {
+    const w = s * (.8 + r * .4);
+    rect(x - w / 2, y - s * .55, w, s * .55 + 2);
+    poly([[x - w / 2 - s * .05, y - s * .55], [x - w * .36, y - s * .85], [x, y - s], [x + w * .36, y - s * .85], [x + w / 2 + s * .05, y - s * .55]]);
+    if (r > .45) { rect(x + w / 2 + s * .04, y - s * .95, s * .24, s * .95 + 2); blob(x + w / 2 + s * .16, y - s * .95, s * .12); }
+    windows(x - w * .15, y - s * .45, w * .3, s * .2, s * .1, r, 0);
+  },
+  windmill(x, y, s, r, t) {
+    c.lineWidth = s * .03; line([[x - s * .12, y + 2], [x, y - s * .85], [x + s * .12, y + 2]]); line([[x - s * .08, y - s * .3], [x + s * .08, y - s * .3]]);
+    const a = t * (1.2 + r) + r * 9, hy = y - s * .88;
+    c.lineWidth = s * .02;
+    for (let k = 0; k < 12; k++) { const b = a + k * TAU / 12; line([[x, hy], [x + cos(b) * s * .2, hy + sin(b) * s * .2]]); }
+    blob(x, hy, s * .04); c.lineWidth = s * .03; line([[x, hy], [x - s * .3, hy + s * .02]]);
+    poly([[x - s * .3, hy - s * .04], [x - s * .42, hy - s * .02], [x - s * .42, hy + s * .06], [x - s * .3, hy + s * .04]]);
+  },
+  villa(x, y, s, r) {
+    const w = s * (.8 + r * .6);
+    rect(x - w / 2, y - s * .5, w, s * .5 + 2);
+    poly([[x - w / 2 - s * .06, y - s * .5], [x, y - s * .66], [x + w / 2 + s * .06, y - s * .5]]);
+    if (r > .5) { rect(x - w * .38, y - s * .9, s * .2, s * .42); poly([[x - w * .38 - s * .03, y - s * .9], [x - w * .38 + s * .1, y - s * .98], [x - w * .38 + s * .23, y - s * .9]]); }
+    windows(x - w * .45, y - s * .42, w * .9, s * .25, s * .12, r, 0);
+  },
+  house(x, y, s, r, t) { // crooked haunted house
+    c.save(); c.translate(x, y); c.rotate((r - .5) * .1);
+    const w = s * .5;
+    rect(-w / 2, -s * .6, w, s * .6 + 2); rect(w * .15, -s * 1.05, s * .07, s * .3);
+    poly([[-w / 2 - s * .07, -s * .6], [s * (r - .5) * .12, -s * 1.1], [w / 2 + s * .07, -s * .6]]);
+    windows(-w / 2, -s * .55, w, s * .45, s * .16, r, t);
+    c.restore();
+  },
+  castle(x, y, s, r) {
+    rect(x - s * .18, y - s, s * .36, s + 2);
+    for (let k = 0; k < 4; k++) if (fr(r, k) > .3) rect(x - s * .18 + k * s * .1, y - s * 1.08, s * .07, s * .09);
+    poly([[x - s * .18, y - s * .45], [x - s * .75, y - s * .45], [x - s * .75, y - s * .2], [x - s * .9, y - s * .3], [x - s * .95, y + 2], [x - s * .18, y + 2]]);
+    if (r > .5) rect(x + s * .18, y - s * .3, s * .4, s * .3 + 2);
+  },
+  lighthouse(x, y, s, r, t) {
+    poly([[x - s * .11, y + 2], [x - s * .07, y - s * .78], [x + s * .07, y - s * .78], [x + s * .11, y + 2]]);
+    rect(x - s * .09, y - s * .82, s * .18, s * .05);
+    poly([[x - s * .07, y - s * .92], [x, y - s * 1.02], [x + s * .07, y - s * .92]]);
+    const a = sin(t * .9 + r * 9);
+    withStyle(T.accent, .18 * abs(a), () => poly([[x, y - s * .87], [x + a * s * 5, y - s * 1.05], [x + a * s * 5, y - s * .7]]));
+    glow(x, y - s * .87, s * .03, 1);
+  },
+  pagoda(x, y, s, r) {
+    const n = 3 + (r * 3 | 0), h = s * .82 / n;
+    for (let k = 0; k < n; k++) {
+      const by = y - k * h, w = s * .3 * (1 - k / n * .55);
+      rect(x - w * .6, by - h, w * 1.2, h + 1);
+      c.beginPath(); c.moveTo(x - w - s * .07, by - h * .78); c.quadraticCurveTo(x - w * .6, by - h * .95, x - w * .5, by - h * 1.25);
+      c.lineTo(x + w * .5, by - h * 1.25); c.quadraticCurveTo(x + w * .6, by - h * .95, x + w + s * .07, by - h * .78); c.fill();
+    }
+    c.lineWidth = s * .02; line([[x, y - n * h - h * .2], [x, y - s]]);
+  },
+  torii(x, y, s) {
+    c.lineWidth = s * .07; line([[x - s * .3, y + 2], [x - s * .27, y - s * .9]]); line([[x + s * .3, y + 2], [x + s * .27, y - s * .9]]);
+    c.lineWidth = s * .05; line([[x - s * .4, y - s * .72], [x + s * .4, y - s * .72]]);
+    c.lineWidth = s * .08; c.beginPath(); c.moveTo(x - s * .55, y - s * .97); c.quadraticCurveTo(x, y - s * .88, x + s * .55, y - s * .97); c.stroke();
+  },
+  pumpkin(x, y, s, r, t) {
+    blob(x - s * .17, y - s * .3, s * .24, s * .3); blob(x + s * .17, y - s * .3, s * .24, s * .3); blob(x, y - s * .32, s * .28, s * .32);
+    c.lineWidth = s * .07; line([[x, y - s * .6], [x + s * .06, y - s * .75]]);
+    withStyle(T.accent, .7 + .3 * sin(t * 9 + r * 20) * sin(t * 3.3), () => {
+      poly([[x - s * .2, y - s * .38], [x - s * .08, y - s * .38], [x - s * .14, y - s * .5]]);
+      poly([[x + s * .2, y - s * .38], [x + s * .08, y - s * .38], [x + s * .14, y - s * .5]]);
+      poly([[x - s * .22, y - s * .24], [x - s * .1, y - s * .16], [x, y - s * .22], [x + s * .1, y - s * .16], [x + s * .22, y - s * .24], [x, y - s * .1]]);
+    });
+  },
+  grave(x, y, s, r) {
+    c.save(); c.translate(x, y); c.rotate((r - .5) * .2);
+    if (r < .3) { c.lineWidth = s * .12; line([[0, 2], [0, -s * .8]]); line([[-s * .22, -s * .58], [s * .22, -s * .58]]); }
+    else { rect(-s * .22, -s * .5, s * .44, s * .5 + 2); blob(0, -s * .5, s * .22); }
+    c.restore();
+  },
+
+  // ---------------------------------------------------------- critters + vehicles
+  horse(x, y, s, r, t) {
+    const ph = t * 9 + r * TAU, hy = y - s * .58 + sin(ph * 2) * s * .03;
+    blob(x, hy, s * .42, s * .16);
+    c.lineWidth = s * .13; line([[x + s * .3, hy - s * .02], [x + s * .44, hy - s * .3]]);
+    c.lineWidth = s * .09; line([[x + s * .44, hy - s * .3], [x + s * .62, hy - s * .18]]);
+    c.lineWidth = s * .05;
+    [[-.3, 0], [-.22, .4], [.24, 2.6], [.32, 3]].forEach(([lx, o]) => {
+      const sw = sin(ph + o), lift = max(0, cos(ph + o)) * s * .12;
+      line([[x + lx * s, hy + s * .06], [x + lx * s + sw * s * .14, hy + s * .28], [x + lx * s + sw * s * .26, y - lift]]);
+    });
+    c.beginPath(); c.moveTo(x - s * .4, hy - s * .05);
+    c.quadraticCurveTo(x - s * .62, hy - s * .12 + sin(ph) * s * .08, x - s * .72, hy + s * .12); c.stroke();
+  },
+  deer(x, y, s, r, t) {
+    const hy = y - s * .62;
+    blob(x, hy, s * .36, s * .15);
+    c.lineWidth = s * .05;
+    [[-.27, -.02], [-.19, .03], [.21, -.02], [.29, .02]].forEach(([a, b]) => line([[x + a * s, hy], [x + (a + b) * s, y]]));
+    c.lineWidth = s * .1;
+    if (r < .5) { const b = sin(t * 1.5 + r * 9) * s * .03; line([[x + s * .28, hy], [x + s * .46, y - s * .2 + b]]); blob(x + s * .5, y - s * .15 + b, s * .09, s * .06, .6); }
+    else {
+      line([[x + s * .28, hy - s * .03], [x + s * .42, hy - s * .38]]); blob(x + s * .5, hy - s * .4, s * .1, s * .06, .3);
+      if (r > .75) { c.lineWidth = s * .025; line([[x + s * .42, hy - s * .45], [x + s * .35, hy - s * .7], [x + s * .28, hy - s * .78]]); line([[x + s * .38, hy - s * .6], [x + s * .46, hy - s * .72]]); }
+    }
+  },
+  sheep(x, y, s, r, t) {
+    const b = sin(t * 1.2 + r * 9) * s * .03;
+    c.lineWidth = s * .06; [-.2, -.1, .12, .22].forEach(a => line([[x + a * s, y - s * .4], [x + a * s, y + 2]]));
+    blob(x, y - s * .5, s * .36, s * .24); blob(x + s * .38, y - s * .45 + b, s * .13, s * .09, .5);
+  },
+  giraffe(x, y, s, r, t) {
+    const ph = t * 3 + r * 9;
+    c.lineWidth = s * .04;
+    [[-.16, 0], [-.1, 1.6], [.12, 3.1], [.18, 4.7]].forEach(([a, o]) => line([[x + a * s, y - s * .52], [x + a * s + sin(ph + o) * s * .07, y + 1]]));
+    blob(x, y - s * .56, s * .22, s * .1, -.12);
+    c.lineWidth = s * .065; line([[x + s * .15, y - s * .6], [x + s * .3, y - s * 1.02]]);
+    blob(x + s * .36, y - s * 1.02, s * .08, s * .035, .35);
+    c.lineWidth = s * .015; line([[x + s * .29, y - s * 1.05], [x + s * .28, y - s * 1.1]]); line([[x - s * .2, y - s * .58], [x - s * .26, y - s * .4]]);
+  },
+  elephant(x, y, s, r, t) {
+    const ph = t * 2.4 + r * 9;
+    c.lineWidth = s * .13;
+    [[-.25, 0], [-.12, 3.1], [.18, 1.6], [.3, 4.7]].forEach(([a, o]) => line([[x + a * s, y - s * .4], [x + a * s + sin(ph + o) * s * .05, y]]));
+    blob(x, y - s * .55, s * .42, s * .28); blob(x + s * .42, y - s * .62, s * .17, s * .17); blob(x + s * .33, y - s * .6, s * .12, s * .18);
+    c.lineWidth = s * .08; c.beginPath(); c.moveTo(x + s * .55, y - s * .6);
+    c.quadraticCurveTo(x + s * .7, y - s * .45, x + s * .64 + sin(ph) * s * .04, y - s * .18); c.stroke();
+    c.lineWidth = s * .03; line([[x - s * .42, y - s * .6], [x - s * .5, y - s * .38]]);
+  },
+  roadrunner(x, y, s, r, t) {
+    const ph = t * 24;
+    blob(x, y - s * .55, s * .3, s * .11, -.2);
+    c.lineWidth = s * .07; line([[x - s * .2, y - s * .55], [x - s * .62, y - s * .8]]);
+    blob(x + s * .3, y - s * .78, s * .1, s * .08);
+    c.lineWidth = s * .04; line([[x + s * .22, y - s * .65], [x + s * .3, y - s * .78], [x + s * .52, y - s * .76]]);
+    line([[x + s * .26, y - s * .86], [x + s * .18, y - s * .98]]);
+    line([[x, y - s * .48], [x + sin(ph) * s * .28, y]]); line([[x, y - s * .48], [x - sin(ph) * s * .28, y]]);
+  },
+  tumbleweed(x, y, s, r, t) {
+    const R = s / 2, cy = y - R - abs(sin(t * 3.2 + r * 9)) * s * .7, rot = t * 5;
+    c.lineWidth = max(1, s * .045); c.beginPath();
+    for (let k = 0; k < 14; k++) {
+      const a = rot + k * 2.4, ox = x + cos(a) * R * .35, oy = cy + sin(a) * R * .35;
+      c.moveTo(ox + cos(a) * R * .65, oy + sin(a) * R * .65); c.arc(ox, oy, R * .65, a, a + 2.4);
+    }
+    c.stroke();
+  },
+  bird(x, y, s, r, t) {
+    const fl = sin(t * (7 + r * 3) + r * 20) * s * .35;
+    c.lineWidth = max(1, s * .13); c.beginPath(); c.moveTo(x - s, y - fl);
+    c.quadraticCurveTo(x - s * .45, y - s * .3 - fl * .3, x, y);
+    c.quadraticCurveTo(x + s * .45, y - s * .3 - fl * .3, x + s, y - fl); c.stroke();
+  },
+  vulture(x, y, s, r, t) { const a = t * .45 + r * TAU; SPRITES.bird(x + cos(a) * s * 7, y + sin(a) * s * 2, s, r, t * .12); },
+  bat(x, y, s, r, t) {
+    const f = sin(t * 16 + r * 20);
+    y += sin(t * 3 + r * 9) * s * .5;
+    for (const d of [-1, 1]) poly([[x, y], [x + d * s * .4, y - s * .35 * f], [x + d * s, y - s * .15 * f], [x + d * s * .75, y + s * .1], [x + d * s * .45, y + s * .02], [x + d * s * .25, y + s * .12]]);
+    blob(x, y, s * .13, s * .17);
+  },
+  witch(x, y, s, r, t) {
+    y += sin(t * 1.5) * s * .2;
+    c.lineWidth = s * .05; line([[x - s * .9, y + s * .12], [x + s * .7, y]]);
+    poly([[x - s * .9, y + s * .12], [x - s * 1.25, y - s * .05], [x - s * 1.3, y + s * .2], [x - s * 1.2, y + s * .35]]);
+    poly([[x - s * .35, y + s * .05], [x - s * .05, y - s * .5], [x + s * .2, y + s * .02]]);
+    blob(x - s * .02, y - s * .55, s * .09);
+    poly([[x - s * .2, y - s * .6], [x - s * .25, y - s * 1.05], [x + s * .15, y - s * .6]]);
+    c.lineWidth = s * .04; line([[x - s * .3, y - s * .6], [x + s * .22, y - s * .62]]);
+  },
+  whale(x, y, s, r, t) {
+    y += sin(t * .6 + r * 9) * s * .1;
+    const tw = sin(t * 1.2 + r * 5) * s * .15;
+    blob(x, y, s, s * .3);
+    poly([[x - s * .85, y - s * .05], [x - s * 1.5, y - s * .35 + tw], [x - s * 1.3, y + tw * .5], [x - s * 1.55, y + s * .3 + tw], [x - s * .85, y + s * .08]]);
+    blob(x + s * .15, y + s * .3, s * .28, s * .07, .5);
+  },
+  train(x, y, s, r, t) { // x = front of locomotive, cars trail left
+    const n = 4 + (r * 4 | 0);
+    rect(x - s * 1.7, y - s * .85, s * 1.6, s * .7); rect(x - s * 1.7, y - s * 1.25, s * .6, s * .5);
+    rect(x - s * .45, y - s * 1.2, s * .2, s * .4); poly([[x - s * .1, y - s * .15], [x + s * .2, y], [x - s * .1, y]]);
+    for (let k = 0; k < n; k++) rect(x - s * (3.75 + k * 2.1), y - s * .9, s * 1.95, s * .75);
+    for (let k = 0; k < n * 2 + 3; k++) blob(x - s * (.3 + k * 1.05), y - s * .12, s * .14);
+    if (T.lights) withStyle(T.accent, .85, () => {
+      for (let k = 0; k < n; k++) for (let w = 0; w < 4; w++) if (fr(r, k * 4 + w) > .3) rect(x - s * (3.55 + k * 2.1 + w * .45), y - s * .72, s * .22, s * .2);
+    });
+    withStyle(T.haze, 1, () => {
+      for (let j = 0; j < 9; j++) {
+        const f = (t * .5 + j / 9) % 1;
+        c.globalAlpha = (1 - f) * .45;
+        blob(x - s * .35 - f * s * 7, y - s * 1.35 - f * s * 2.4 - sin(f * 6) * s * .2, s * (.2 + f * .7));
+      }
+    });
+  },
+  sailboat(x, y, s, r, t) {
+    y += sin(t * 1.5 + r * 9) * s * .04;
+    poly([[x - s * .5, y - s * .12], [x + s * .5, y - s * .12], [x + s * .35, y], [x - s * .35, y]]);
+    c.lineWidth = max(1, s * .025); line([[x, y - s * .12], [x, y - s * 1.1]]);
+    poly([[x + s * .03, y - s * .17], [x + s * .03, y - s * 1.05], [x + s * .42, y - s * .17]]);
+    poly([[x - s * .03, y - s * .95], [x - s * .38, y - s * .2], [x - s * .03, y - s * .2]]);
+  },
+  rover(x, y, s, r, t) {
+    rect(x - s * .5, y - s * .55, s, s * .22);
+    c.lineWidth = s * .04;
+    [-.38, 0, .38].forEach(a => { line([[x + a * s, y - s * .33], [x + a * s, y - s * .15]]); blob(x + a * s, y - s * .12, s * .12); });
+    line([[x + s * .3, y - s * .55], [x + s * .3, y - s * .95]]); rect(x + s * .22, y - s * 1.02, s * .2, s * .1);
+    rect(x - s * .6, y - s * .62, s * .65, s * .04);
+    c.lineWidth = s * .015; line([[x - s * .3, y - s * .6], [x - s * .35, y - s * .9]]);
+  },
+  plane(x, y, s, r, t) {
+    c.lineWidth = max(1, s * .15); line([[x - s, y], [x + s, y]]); line([[x - s * .1, y], [x + s * .3, y + s * .35]]); line([[x + s * .8, y], [x + s, y - s * .35]]);
+    withStyle('#ff4b4b', sin(t * 5) > .6 ? 1 : 0, () => blob(x + s * .3, y + s * .3, max(1.2, s * .14)));
+    withStyle('#ffffff', sin(t * 5 + 2) > .8 ? 1 : 0, () => blob(x + s, y - s * .3, max(1.2, s * .12)));
+  },
+
+  // ---------------------------------------------------------- fantasy + sci-fi
+  lolli(x, y, s, r, t) {
+    const tx = x + sin(t * .8 + r * 9) * s * .03 + (r - .5) * s * .25, ty = y - s * .78;
+    c.lineWidth = s * .035; c.beginPath(); c.moveTo(x, y + 2); c.quadraticCurveTo(x, y - s * .5, tx, ty); c.stroke();
+    const R = s * (.16 + fr(r, 1) * .1);
+    blob(tx, ty - R * .7, R * 1.1, R);
+    for (let k = 0; k < 2; k++) glow(tx + (fr(r, k + 2) - .5) * R * 1.4, ty - R * (.3 + fr(r, k + 5) * 1.1), s * .01, .35 + .35 * sin(t * 2 + k + r * 9));
+  },
+  mushroom(x, y, s, r, t) {
+    const lean = (r - .5) * s * .3;
+    c.lineWidth = s * .16; c.beginPath(); c.moveTo(x, y + 2); c.quadraticCurveTo(x, y - s * .4, x + lean, y - s * .62); c.stroke();
+    c.beginPath(); c.ellipse(x + lean, y - s * .6, s * .42, s * .3, lean / s, PI, TAU); c.fill();
+    for (let k = 0; k < 4; k++) glow(x + lean + (k - 1.5) * s * .18, y - s * (.68 + fr(r, k) * .1), s * .035, .6 + .4 * sin(t * 1.5 + k * 2 + r * 9));
+  },
+  crystal(x, y, s, r, t) {
+    for (let k = 0; k < 3 + (r * 3 | 0); k++) {
+      const h = s * (.4 + fr(r, k + 3) * .6), w = s * .09;
+      c.save(); c.translate(x + (k - 1.5) * s * .1, y + 2); c.rotate((fr(r, k) - .5) * .9);
+      poly([[-w, 0], [-w, -h * .8], [0, -h], [w, -h * .8], [w, 0]]);
+      withStyle(T.accent, .3 + .25 * sin(t * 2 + k + r * 9), () => poly([[0, 0], [0, -h], [w, -h * .8], [w, 0]]));
+      c.restore();
+    }
+  },
+  stalk(x, y, s, r, t) {
+    const tx = x + sin(t * .9 + r * 9) * s * .12, ty = y - s * (.7 + r * .3);
+    c.lineWidth = max(1, s * .03); c.beginPath(); c.moveTo(x, y + 2); c.quadraticCurveTo(x - s * .1, y - s * .5, tx, ty); c.stroke();
+    blob(tx, ty, s * .07); glow(tx, ty, s * .035, .6 + .4 * sin(t * 2.5 + r * 30));
+  },
+  floater(x, y, s, r, t) { // floating rock island
+    y += sin(t * .7 + r * 9) * s * .15;
+    poly([[x - s, y], [x + s, y], [x + s * .4, y + s * .5], [x + s * .1, y + s * 1.1], [x - s * .3, y + s * .6]]);
+    if (r > .4) { c.lineWidth = s * .06; line([[x + s * .2, y], [x + s * .2, y - s * .4]]); blob(x + s * .2, y - s * .55, s * .22, s * .18); }
+  },
+  cloud(x, y, s, r) {
+    for (let k = 0; k < 4; k++) // long thin lens shapes stacked = streaky cloud
+      blob(x + (fr(r, k + 9) - .5) * s * 4, y + k * s * .3, s * (1.5 + fr(r, k + 5) * 3.5), s * (.12 + fr(r, k) * .14));
+  },
+};
+
+function branch(x, y, a, len, d, r, tuft) { // recursive limb: joshua trees, dead trees
+  const X = x + cos(a) * len, Y = y + sin(a) * len;
+  c.lineWidth = max(1.2, len * .22); line([[x, y], [X, Y]]);
+  if (!d) {
+    if (!tuft) return;
+    c.lineWidth = max(1, len * .06); c.beginPath();
+    for (let k = 0; k < 11; k++) { const b = a + (k - 5) * .3; c.moveTo(X, Y); c.lineTo(X + cos(b) * len * .5, Y + sin(b) * len * .5); }
+    return c.stroke();
+  }
+  const n = d >= 3 ? 2 : 1 + (fr(r, d) > .45);
+  for (let j = 0; j < n; j++) {
+    const turn = n === 1 ? (fr(r, d + j) - .5) * .6 : (j ? 1 : -1) * (.45 + fr(r, d + j) * .4);
+    branch(X, Y, max(-PI * .95, min(-PI * .05, a + turn)), len * .72, d - 1, fr(r, d * 3 + j), tuft);
+  }
+}
+
+function windows(x0, y0, w, h, cell, r, t) { // lit-window grid, only when theme.lights
+  if (!T.lights) return;
+  withStyle(T.accent, 1, () => {
+    const cols = max(1, floor(w / cell)), rows = max(1, floor(h / cell)), seed = r * 1e6 | 0, ox = (w - cols * cell) / 2;
+    for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++) {
+      const q = hash(i * 97 + j, seed);
+      if (q < .55) continue;
+      c.globalAlpha = q > .97 ? .5 + .5 * sin(t * 3 + i + j) : .5 + .5 * fr(q, 1);
+      rect(x0 + ox + i * cell + cell * .25, y0 + j * cell + cell * .25, cell * .5, cell * .45);
+    }
+  });
+}
+
+/* ================================================================ THEMES
+   Order here = order in the picker. */
+const desert = {
+  name: 'High Desert', sub: 'golden hour',
+  sky: ['#1b1033', '#3d1b4d', '#8e3352', '#e2643f', '#f9a64b', '#ffd98a'], horizon: .6,
+  suns: [{ x: .68, y: .47, r: .1, color: '#fff0c4', glow: '#ff8f3f', glowR: 5, bands: 6 }],
+  near: '#170a12', far: '#c0605a', haze: '#ffb36b', rim: '#ffd28f', cloud: '#ff8f6b', stars: .4, speed: 230,
+  layers: [
+    { sky: true, depth: .99, yr: [.12, .42], color: 'cloud', alpha: .55, items: { cloud: 1 }, gap: 300, density: .65, size: [14, 30] },
+    { depth: .97, y: .59, ridge: { amp: 120, scale: 380, steps: 5 }, mist: .45 },
+    { depth: .86, y: .62, ridge: { amp: 18, scale: 300 }, items: { mesa: 3, butte: 2, spire: 1 }, gap: 300, density: .5, size: [45, 120], mist: .5 },
+    { depth: .7, y: .665, ridge: { amp: 12, scale: 300 }, items: { bush: 5, joshua: [2, 2.2], rock: 1, saguaro: [1, 2] }, gap: 55, density: .55, size: [10, 22], mist: .35 },
+    { depth: .45, y: .75, ridge: { amp: 22, scale: 260 }, items: { saguaro: 3, bush: [4, .5], pear: [2, .5], rock: [2, .3] }, gap: 85, density: .7, size: [30, 85], mist: .15 },
+    { depth: .22, y: .86, ridge: { amp: 18, scale: 400 }, items: { saguaro: 2, bush: [3, .4], pear: [2, .45], rock: [2, .3], joshua: [1, 1.1] }, gap: 150, density: .55, size: [70, 190] },
+    { depth: .2, y: .9, ground: false, items: { pole: 1 }, gap: 560, density: 1, jitter: 0, size: [340, 340], wires: true },
+    { depth: .03, y: .955, ridge: { amp: 14, scale: 160 }, items: { grass: 4, rock: [1, .5], post: [1, 1.3] }, gap: 40, density: .8, size: [28, 60] },
+  ],
+  actors: [
+    { kind: 'train', layer: 3, pace: .55, every: [40, 80], size: [8, 8], w: 22 },
+    { kind: 'horse', layer: 4, pace: .62, every: [20, 45], herd: [3, 7], size: [24, 30], spacing: 1.7 },
+    { kind: 'tumbleweed', layer: 5, pace: .3, every: [6, 16], size: [22, 40] },
+    { kind: 'roadrunner', layer: 5, pace: .8, every: [35, 70], size: [30, 30] },
+    { kind: 'vulture', layer: 0, y: [.16, .3], v: -4, every: [30, 60], herd: [2, 3], size: [7, 10], spacing: 5, w: 9 },
+  ],
+  motes: { n: 50, color: '#ffd6a0', size: [.5, 1.6], alpha: .35, y: [.55, 1], wind: 18 },
+};
+
+const THEMES = {
+  desert,
+
+  night: {
+    ...desert, name: 'Desert Night', sub: 'after dark', lights: true,
+    sky: ['#02030a', '#060a1c', '#0f1834', '#1f2c50', '#34456e'],
+    suns: [{ x: .24, y: .2, r: .045, color: '#f4f0e0', glow: '#7d8fc4', glowR: 7 }],
+    near: '#03040a', far: '#2a3656', haze: '#55679a', rim: '#a3b6e6', cloud: '#3a4a7a', accent: '#ffcf7a', stars: 1, speed: 200,
+    actors: desert.actors.map(a => a.kind === 'vulture' ? { ...a, kind: 'bat', v: -40, herd: [1, 3], size: [5, 7], w: 2 } : a),
+    motes: null,
+  },
+
+  savanna: {
+    name: 'Savanna', sub: 'red sundown',
+    sky: ['#2b1630', '#6b2a3a', '#c4503a', '#f08a3a', '#ffc46b'], horizon: .62,
+    suns: [{ x: .3, y: .56, r: .12, color: '#ffe3a3', glow: '#ff5a2a', glowR: 4 }],
+    near: '#1a0b0a', far: '#b85a3e', haze: '#ffae60', rim: '#ffd08a', cloud: '#ff7a5a', stars: .2, speed: 190,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .35], color: 'cloud', alpha: .45, items: { cloud: 1 }, gap: 340, density: .55, size: [12, 26] },
+      { depth: .97, y: .615, ridge: { amp: 40, scale: 600 }, mist: .5 },
+      { depth: .82, y: .65, ridge: { amp: 10, scale: 300 }, items: { acacia: 2, bush: [3, .3] }, gap: 80, density: .45, size: [30, 55], mist: .4 },
+      { depth: .55, y: .72, ridge: { amp: 10, scale: 300 }, items: { acacia: 2, bush: [2, .3], rock: [1, .2] }, gap: 160, density: .55, size: [70, 120], mist: .2 },
+      { depth: .25, y: .84, ridge: { amp: 10, scale: 300 }, items: { acacia: [1, 1], grass: [4, .3], rock: [1, .2] }, gap: 130, density: .6, size: [120, 220] },
+      { depth: .03, y: .96, ridge: { amp: 12, scale: 160 }, items: { grass: 5, rock: [1, .4] }, gap: 36, density: .85, size: [30, 70] },
+    ],
+    actors: [
+      { kind: 'giraffe', layer: 3, pace: .15, every: [20, 40], herd: [1, 3], size: [70, 85], spacing: 1.2 },
+      { kind: 'elephant', layer: 2, pace: .1, every: [25, 50], herd: [2, 5], size: [26, 36], spacing: 1.3 },
+      { kind: 'bird', layer: 0, y: [.15, .35], v: -50, every: [12, 30], herd: [4, 8], size: [3, 5], spacing: 4 },
+    ],
+    motes: { n: 40, color: '#ffd6a0', size: [.5, 1.4], alpha: .3, y: [.55, 1], wind: 12 },
+  },
+
+  forest: {
+    name: 'Pine Valley', sub: 'misty dawn',
+    sky: ['#16213a', '#2f4a5e', '#6f8f8c', '#c9c7a3', '#f2dfb0'], horizon: .6,
+    suns: [{ x: .32, y: .5, r: .05, color: '#fff7e0', glow: '#f6d79a', glowR: 8 }],
+    near: '#0a1310', far: '#8ea89a', haze: '#ece8d2', cloud: '#f4d9b8', stars: 0, speed: 200,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .4], color: 'cloud', alpha: .3, items: { cloud: 1 }, gap: 420, density: .5, size: [10, 20] },
+      { depth: .97, y: .58, ridge: { amp: 160, scale: 520, sharp: true }, mist: .7 },
+      { depth: .88, y: .62, ridge: { amp: 40, scale: 420 }, items: { pine: 1 }, gap: 9, density: .9, size: [18, 34], mist: .6 },
+      { depth: .72, y: .68, ridge: { amp: 30, scale: 380 }, items: { pine: 4, tree: [1, .7] }, gap: 16, density: .9, size: [34, 70], mist: .5 },
+      { depth: .5, y: .76, ridge: { amp: 20, scale: 300 }, items: { pine: 3, tree: [2, .8], rock: [.5, .15], deer: [.3, .35] }, gap: 34, density: .85, size: [60, 130], mist: .3 },
+      { depth: .22, y: .88, ridge: { amp: 10, scale: 250 }, items: { pine: 3, tree: [1, .8], fern: [2, .25], rock: [1, .12] }, gap: 110, density: .6, size: [160, 360], mist: .1 },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 160 }, items: { fern: 3, grass: 3, rock: [1, .5] }, gap: 40, density: .85, size: [30, 70] },
+    ],
+    actors: [{ kind: 'bird', layer: 0, y: [.18, .34], v: -30, every: [15, 35], herd: [5, 9], size: [3, 5], spacing: 4 }],
+    motes: { n: 40, color: '#fff3c4', size: [.6, 1.6], alpha: .5, y: [.5, 1], glow: true, wind: 6 },
+  },
+
+  autumn: {
+    name: 'Harvest Country', sub: 'october afternoon',
+    sky: ['#2c3e66', '#5b6c95', '#c58f87', '#f2b880', '#ffe0a8'], horizon: .6,
+    suns: [{ x: .78, y: .44, r: .06, color: '#fff2d0', glow: '#ffb070', glowR: 6 }],
+    near: '#2a0f08', far: '#c98a63', haze: '#ffd2a0', cloud: '#ffd8c0', stars: 0, speed: 180,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .38], color: 'cloud', alpha: .5, items: { cloud: 1 }, gap: 320, density: .6, size: [12, 26] },
+      { depth: .96, y: .6, ridge: { amp: 70, scale: 500 }, mist: .45 },
+      { depth: .82, y: .64, ridge: { amp: 30, scale: 350 }, items: { tree: 4, barn: [.5, .7], windmill: [.3, 1.1] }, gap: 26, density: .7, size: [26, 45], mist: .4 },
+      { depth: .6, y: .72, ridge: { amp: 22, scale: 300 }, items: { tree: 3, hay: [2, .3], barn: [.6, .8] }, gap: 70, density: .65, size: [60, 110], mist: .25 },
+      { depth: .32, y: .82, ridge: { amp: 14, scale: 280 }, items: { tree: 3, hay: [2, .25], bush: [1, .3] }, gap: 140, density: .6, size: [140, 260] },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 160 }, items: { grass: 3, wheat: 3, post: [1, 1.2] }, gap: 40, density: .85, size: [30, 70], wires: true },
+    ],
+    actors: [{ kind: 'bird', layer: 0, y: [.15, .3], v: -45, every: [12, 28], herd: [5, 11], size: [3, 5], spacing: 3 }],
+    motes: { n: 45, color: ['#e8642c', '#f2a43a', '#b8401f', '#d98a2b'], size: [1.5, 3.2], alpha: .9, y: [0, 1], wind: 30, fall: 25, shape: 'leaf' },
+  },
+
+  storm: {
+    name: 'Prairie Storm', sub: 'thunderhead', lightning: true,
+    sky: ['#0d1418', '#1f2b33', '#3b4a52', '#66757a', '#9aa5a3'], horizon: .62,
+    suns: [],
+    near: '#0b0f10', far: '#5c6a6d', haze: '#a4b0ae', cloud: '#1a2328', stars: 0, speed: 210,
+    layers: [
+      { sky: true, depth: .99, yr: [.05, .3], color: 'cloud', alpha: .7, items: { cloud: 1 }, gap: 200, density: .8, size: [20, 40] },
+      { depth: .96, y: .62, ridge: { amp: 25, scale: 600 }, mist: .4 },
+      { depth: .8, y: .66, ridge: { amp: 12, scale: 400 }, items: { windmill: 1, barn: 1, tree: [2, .6] }, gap: 160, density: .45, size: [40, 60], mist: .35 },
+      { depth: .55, y: .74, ridge: { amp: 8, scale: 300 }, items: { wheat: 1 }, gap: 18, density: .95, size: [20, 26], mist: .15 },
+      { depth: .3, y: .84, ground: false, items: { pole: 1 }, gap: 600, density: 1, jitter: 0, size: [300, 300], wires: true },
+      { depth: .25, y: .86, ridge: { amp: 6, scale: 300 }, items: { wheat: 1 }, gap: 22, density: 1, size: [34, 44] },
+      { depth: .03, y: .96, ridge: { amp: 8, scale: 160 }, items: { wheat: 3, post: 1 }, gap: 42, density: .9, size: [40, 70], wires: true },
+    ],
+    actors: [],
+    motes: { n: 140, color: '#c9d6dc', size: [.7, 1.3], alpha: .35, y: [0, 1], wind: 140, fall: 700, shape: 'rain' },
+  },
+
+  aurora: {
+    name: 'Northern Lights', sub: 'arctic night', aurora: ['#4dffb0', '#7a6bff', '#3dd9ff'],
+    sky: ['#020611', '#06142a', '#0c2a45', '#1b4a5e', '#3d7480'], horizon: .62,
+    suns: [{ x: .82, y: .16, r: .025, color: '#eef6ff', glow: '#8fc0ff', glowR: 6 }],
+    near: '#02060a', far: '#3e6273', haze: '#9cc4d0', rim: '#d8f4ff', stars: 1, speed: 170,
+    layers: [
+      { depth: .97, y: .6, ridge: { amp: 150, scale: 360, sharp: true }, mist: .35 },
+      { depth: .85, y: .64, ridge: { amp: 30, scale: 400 }, items: { pine: 1 }, gap: 12, density: .75, size: [16, 30], mist: .3 },
+      { depth: .62, y: .72, ridge: { amp: 20, scale: 300 }, items: { pine: 4, deer: [.4, .4] }, gap: 30, density: .7, size: [40, 90], mist: .2 },
+      { depth: .3, y: .84, ridge: { amp: 14, scale: 260 }, items: { pine: 3, rock: [1, .15] }, gap: 110, density: .55, size: [150, 300] },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 200 }, items: { rock: [1, .5], grass: 2 }, gap: 60, density: .6, size: [30, 60] },
+    ],
+    actors: [],
+    motes: { n: 120, color: '#ffffff', size: [.6, 1.8], alpha: .7, y: [0, 1], wind: 20, fall: 30 },
+  },
+
+  highlands: {
+    name: 'Highlands', sub: 'drizzle on the moor',
+    sky: ['#1e2430', '#3a4656', '#6f7d86', '#a9b0a5', '#d8d3b8'], horizon: .6,
+    suns: [{ x: .62, y: .4, r: .04, color: '#f4f0dc', glow: '#d9d6c0', glowR: 9 }],
+    near: '#0d120e', far: '#76857c', haze: '#c3c9b8', cloud: '#8e9893', stars: 0, speed: 180,
+    layers: [
+      { sky: true, depth: .99, yr: [.05, .35], color: 'cloud', alpha: .5, items: { cloud: 1 }, gap: 240, density: .75, size: [16, 34] },
+      { depth: .97, y: .6, ridge: { amp: 120, scale: 520 }, mist: .45 },
+      { depth: .85, y: .64, ridge: { amp: 50, scale: 380 }, items: { castle: [.5, 1.2], tree: [1, .5], rock: [1, .2] }, gap: 90, density: .4, size: [45, 65], mist: .35 },
+      { depth: .62, y: .72, ridge: { amp: 30, scale: 320 }, items: { sheep: 3, rock: [1, .5], bush: [2, .6], wall: [3, .8] }, gap: 50, density: .6, size: [22, 30], mist: .2 },
+      { depth: .32, y: .83, ridge: { amp: 18, scale: 300 }, items: { wall: 6, sheep: [2, 1.1], rock: [1, .8] }, gap: 40, density: .9, size: [38, 46] },
+      { depth: .03, y: .96, ridge: { amp: 12, scale: 170 }, items: { grass: 3, fern: 2, rock: [1, .4] }, gap: 40, density: .85, size: [30, 70] },
+    ],
+    actors: [{ kind: 'bird', layer: 0, y: [.2, .35], v: -25, every: [20, 40], herd: [2, 4], size: [4, 6], spacing: 5 }],
+    motes: { n: 90, color: '#dfe6e6', size: [.5, 1], alpha: .25, y: [0, 1], wind: 60, fall: 400, shape: 'rain' },
+  },
+
+  tuscany: {
+    name: 'Tuscany', sub: 'late summer',
+    sky: ['#3a4a78', '#7b7fa8', '#d6a08a', '#f4c78f', '#fbe6b4'], horizon: .6,
+    suns: [{ x: .2, y: .5, r: .07, color: '#fff4d6', glow: '#ffc98a', glowR: 6 }],
+    near: '#2a1e18', far: '#b59a85', haze: '#ffe3b8', cloud: '#ffe0c8', accent: '#ffd28a', stars: 0, speed: 160,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .35], color: 'cloud', alpha: .45, items: { cloud: 1 }, gap: 360, density: .5, size: [12, 24] },
+      { depth: .97, y: .6, ridge: { amp: 70, scale: 450 }, mist: .45 },
+      { depth: .85, y: .64, ridge: { amp: 40, scale: 300 }, items: { cypress: 3, villa: [1, .6], tree: [1, .5] }, gap: 22, density: .6, size: [24, 40], mist: .35 },
+      { depth: .62, y: .72, ridge: { amp: 30, scale: 330 }, items: { cypress: 3, tree: [2, .6], villa: [.6, .7], bush: [3, .2] }, gap: 40, density: .7, size: [60, 100], mist: .2 },
+      { depth: .32, y: .83, ridge: { amp: 16, scale: 300 }, items: { cypress: 3, tree: [1, .7], bush: [2, .2] }, gap: 110, density: .65, size: [160, 280] },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 160 }, items: { grass: 3, bush: [2, .4], post: [1, 1] }, gap: 42, density: .8, size: [30, 64], wires: true },
+    ],
+    actors: [{ kind: 'bird', layer: 0, y: [.15, .3], v: -35, every: [15, 30], herd: [2, 5], size: [3, 5], spacing: 4 }],
+    motes: { n: 35, color: '#fff2c4', size: [.6, 1.4], alpha: .45, y: [.4, 1], glow: true, wind: 8 },
+  },
+
+  sakura: {
+    name: 'Sakura', sub: 'spring dusk',
+    sky: ['#2b2d52', '#5c4f7d', '#b57a9c', '#f2b5b5', '#fde3d3'], horizon: .6,
+    suns: [{ x: .7, y: .38, r: .05, color: '#fff3ec', glow: '#ffc0c8', glowR: 7 }],
+    near: '#1d1424', far: '#a98aa8', haze: '#ffd6dc', cloud: '#ffd0d8', stars: .3, speed: 150,
+    layers: [
+      { sky: true, depth: .99, yr: [.12, .4], color: 'cloud', alpha: .4, items: { cloud: 1 }, gap: 380, density: .55, size: [12, 24] },
+      { depth: .985, y: .6, ridge: { amp: 260, scale: 900, sharp: true }, mist: .35 },
+      { depth: .85, y: .64, ridge: { amp: 30, scale: 360 }, items: { cherry: 3, pagoda: [.4, 1.6], pine: [1, .8] }, gap: 28, density: .7, size: [30, 50], mist: .45 },
+      { depth: .6, y: .72, ridge: { amp: 20, scale: 300 }, items: { cherry: 3, torii: [.4, .9], pine: [1, .9] }, gap: 60, density: .7, size: [70, 120], mist: .25 },
+      { depth: .3, y: .84, ridge: { amp: 12, scale: 280 }, items: { cherry: 1 }, gap: 200, density: .6, size: [220, 340] },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 160 }, items: { grass: 3, rock: [1, .4], fern: 1 }, gap: 44, density: .8, size: [30, 64] },
+    ],
+    actors: [{ kind: 'bird', layer: 0, y: [.18, .32], v: -30, every: [18, 36], herd: [3, 6], size: [3, 5], spacing: 4 }],
+    motes: { n: 70, color: ['#ffc7d6', '#ffb0c4', '#ffe1ea'], size: [1.4, 2.6], alpha: .85, y: [0, 1], wind: 25, fall: 18, shape: 'leaf' },
+  },
+
+  coast: {
+    name: 'Coast Road', sub: 'sea breeze',
+    sky: ['#20345e', '#4b6aa0', '#9cb6d6', '#f2cfa8', '#ffe9c7'], horizon: .61,
+    suns: [{ x: .55, y: .5, r: .06, color: '#fff8e4', glow: '#ffd8a0', glowR: 6 }],
+    near: '#14202c', far: '#8aa2b8', haze: '#f6e2c6', cloud: '#fff0e0', accent: '#fff3c0', stars: 0, speed: 200,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .38], color: 'cloud', alpha: .55, items: { cloud: 1 }, gap: 300, density: .6, size: [14, 28] },
+      { depth: .97, y: .6, ridge: { amp: 40, scale: 300 }, mist: .4 },
+      { depth: .93, y: .612, color: '#6f8db3', water: .14 },
+      { depth: .55, y: .75, ridge: { amp: 70, scale: 360 }, items: { lighthouse: [.15, 1.6], bush: [3, .3], tree: [1, .5], rock: [1, .2] }, gap: 90, density: .5, size: [70, 110] },
+      { depth: .28, y: .86, ridge: { amp: 20, scale: 300 }, items: { palm: 3, bush: [2, .25], rock: [1, .15] }, gap: 150, density: .6, size: [180, 300] },
+      { depth: .03, y: .965, ridge: { amp: 10, scale: 160 }, items: { grass: 4, post: [1, 1], rock: [1, .4] }, gap: 40, density: .85, size: [30, 64], wires: true },
+    ],
+    actors: [
+      { kind: 'sailboat', layer: 2, pace: .9, every: [10, 25], dy: [.01, .1], size: [14, 26] },
+      { kind: 'bird', layer: 0, y: [.2, .42], v: -40, every: [8, 20], herd: [1, 3], size: [5, 8], spacing: 6 },
+    ],
+    motes: null,
+  },
+
+  jungle: {
+    name: 'Karst Jungle', sub: 'humid noon',
+    sky: ['#0b2027', '#1c4a48', '#3f7f6b', '#a6c98f', '#eef0b8'], horizon: .62,
+    suns: [{ x: .6, y: .3, r: .06, color: '#fffbe0', glow: '#e9f5a8', glowR: 7 }],
+    near: '#04120b', far: '#6c9f86', haze: '#d9ecc6', cloud: '#e8f3c8', stars: 0, speed: 180,
+    layers: [
+      { sky: true, depth: .99, yr: [.12, .4], color: 'cloud', alpha: .35, items: { cloud: 1 }, gap: 300, density: .6, size: [12, 24] },
+      { depth: .97, y: .62, ridge: { amp: 220, scale: 170, sharp: true }, mist: .7 },
+      { depth: .85, y: .65, ridge: { amp: 50, scale: 300, sharp: true }, items: { palm: 1, tree: 2 }, gap: 22, density: .7, size: [26, 46], mist: .6 },
+      { depth: .65, y: .72, ridge: { amp: 25, scale: 300 }, items: { palm: 2, leafy: [3, .5], tree: 2 }, gap: 28, density: .9, size: [50, 100], mist: .45 },
+      { depth: .4, y: .81, ridge: { amp: 14, scale: 260 }, items: { palm: 2, leafy: [3, .6], fern: [2, .5] }, gap: 60, density: .85, size: [90, 180], mist: .2 },
+      { depth: .04, y: .97, ridge: { amp: 16, scale: 180 }, items: { leafy: 3, fern: 3, grass: 1 }, gap: 50, density: .85, size: [60, 120] },
+    ],
+    actors: [{ kind: 'bird', layer: 2, y: [.25, .45], v: -70, every: [10, 25], herd: [3, 6], size: [5, 7], spacing: 3 }],
+    motes: { n: 45, color: '#f6ffd0', size: [.5, 1.4], alpha: .45, y: [.3, 1], glow: true, wind: 4 },
+  },
+
+  deep: {
+    name: 'The Deep', sub: 'kelp forest', rays: '#c8fbff',
+    sky: ['#3fc2bd', '#1a8a98', '#0d5a75', '#073452', '#041e36'], horizon: .85,
+    suns: [],
+    near: '#010910', far: '#1d6f80', haze: '#4cc4c4', accent: '#9ff6ff', stars: 0, speed: 110,
+    layers: [
+      { depth: .97, y: .68, ridge: { amp: 90, scale: 400 }, mist: .4 },
+      { depth: .82, y: .72, ridge: { amp: 30, scale: 300 }, items: { kelp: 3, coral: [2, .4], rock: [1, .3] }, gap: 24, density: .7, size: [60, 120], mist: .35 },
+      { depth: .58, y: .8, ridge: { amp: 22, scale: 260 }, items: { kelp: 3, coral: [2, .4], rock: [1, .25] }, gap: 50, density: .75, size: [120, 220], mist: .2 },
+      { depth: .25, y: .9, ridge: { amp: 16, scale: 240 }, items: { kelp: 3, coral: [2, .35] }, gap: 110, density: .65, size: [260, 420] },
+      { depth: .03, y: .975, ridge: { amp: 14, scale: 160 }, items: { coral: 2, rock: [1, .4], grass: 2 }, gap: 50, density: .8, size: [40, 80] },
+    ],
+    actors: [
+      { kind: 'fish', layer: 1, y: [.4, .6], pace: -.4, every: [6, 14], herd: [6, 14], size: [5, 8], spacing: 2.5 },
+      { kind: 'fish', layer: 2, y: [.45, .7], pace: -.2, every: [10, 20], herd: [3, 7], size: [10, 16], spacing: 3 },
+      { kind: 'jelly', layer: 1, y: [.25, .5], v: -6, every: [15, 30], herd: [1, 3], size: [10, 18], spacing: 5 },
+      { kind: 'whale', layer: 0, y: [.25, .4], v: -12, every: [50, 90], size: [60, 90], w: 2.5 },
+    ],
+    motes: { n: 50, color: '#d8fbff', size: [1.2, 3], alpha: .45, y: [0, 1], wind: 6, fall: -40, shape: 'bubble' },
+  },
+
+  fairy: {
+    name: 'Faerie Hollow', sub: 'twin moons',
+    sky: ['#0d0626', '#25124f', '#4b2a7d', '#8c4fa3', '#e07fb3', '#ffc2c9'], horizon: .62,
+    suns: [{ x: .24, y: .22, r: .06, color: '#fff4ff', glow: '#c79bff', glowR: 5, ring: '#f0d8ff' },
+           { x: .37, y: .12, r: .018, color: '#d9fff5', glow: '#7dfcd8', glowR: 6 }],
+    near: '#110722', far: '#9a5fb8', haze: '#ff9fd0', rim: '#ffd1f2', cloud: '#ff9fd0', accent: '#7dfcd8', stars: 1, speed: 150,
+    layers: [
+      { sky: true, depth: .99, yr: [.1, .45], color: 'cloud', alpha: .25, items: { cloud: 1 }, gap: 400, density: .5, size: [10, 20] },
+      { depth: .97, y: .6, ridge: { amp: 110, scale: 420 }, mist: .55 },
+      { depth: .85, y: .64, ridge: { amp: 40, scale: 260 }, items: { lolli: 1 }, gap: 26, density: .7, size: [30, 60], mist: .5 },
+      { depth: .65, y: .71, ridge: { amp: 30, scale: 300 }, items: { lolli: 3, mushroom: [2, .35] }, gap: 40, density: .8, size: [60, 120], mist: .4 },
+      { depth: .4, y: .8, ridge: { amp: 18, scale: 260 }, items: { lolli: 2, mushroom: [3, .45], rock: [1, .25] }, gap: 70, density: .8, size: [90, 200], mist: .2 },
+      { depth: .04, y: .96, ridge: { amp: 12, scale: 160 }, items: { grass: 3, mushroom: [2, .45], fern: 1 }, gap: 40, density: .85, size: [40, 90] },
+    ],
+    actors: [{ kind: 'whale', layer: 1, y: [.28, .42], v: -9, every: [35, 70], size: [40, 70], w: 2.5 }],
+    motes: { n: 90, color: '#7dfcd8', size: [.8, 2.2], alpha: .9, y: [.35, 1], glow: true, blink: true, wind: 4 },
+  },
+
+  halloween: {
+    name: "Hallow's Eve", sub: 'witching hour', lights: true,
+    sky: ['#0b0716', '#1c1230', '#3b1f45', '#6e3346', '#c25a3c'], horizon: .62,
+    suns: [{ x: .62, y: .3, r: .11, color: '#ffd59a', glow: '#ff7a2f', glowR: 4 }],
+    near: '#07050a', far: '#4a3050', haze: '#a3708a', accent: '#ffae3c', cloud: '#2b1a35', stars: .8, speed: 140,
+    layers: [
+      { sky: true, depth: .99, yr: [.15, .4], color: 'cloud', alpha: .8, items: { cloud: 1 }, gap: 420, density: .5, size: [10, 20] },
+      { depth: .97, y: .62, ridge: { amp: 80, scale: 400 }, mist: .35 },
+      { depth: .85, y: .66, ridge: { amp: 40, scale: 300 }, items: { deadtree: 3, house: [.6, 1.8], pine: [2, .8] }, gap: 40, density: .6, size: [30, 55], mist: .3 },
+      { depth: .6, y: .74, ridge: { amp: 20, scale: 260 }, items: { grave: [4, .3], deadtree: 2, pumpkin: [1, .2] }, gap: 40, density: .7, size: [60, 110], mist: .3 },
+      { depth: .3, y: .85, ridge: { amp: 14, scale: 260 }, items: { deadtree: 2, grave: [2, .25], pumpkin: [2, .2] }, gap: 130, density: .6, size: [150, 260], mist: .1 },
+      { depth: .03, y: .96, ridge: { amp: 10, scale: 160 }, items: { grass: 3, pumpkin: [1, .6], post: [1, 1] }, gap: 44, density: .8, size: [30, 64], wires: true },
+    ],
+    actors: [
+      { kind: 'bat', layer: 0, y: [.15, .45], v: -60, every: [6, 15], herd: [2, 6], size: [6, 10], spacing: 3 },
+      { kind: 'witch', layer: 0, y: [.22, .32], v: 70, every: [40, 70], size: [26, 30], w: 2 },
+    ],
+    motes: { n: 30, color: '#b6ff8a', size: [.6, 1.6], alpha: .8, y: [.55, 1], glow: true, blink: true, wind: 4 },
+  },
+
+  volcano: {
+    name: 'Ember Lands', sub: 'eruption season',
+    sky: ['#0a0504', '#2a0b08', '#5e1a10', '#a33a18', '#e86a2a'], horizon: .62,
+    suns: [],
+    near: '#070304', far: '#4a1e1a', haze: '#ff6a2a', rim: '#ff9a4a', accent: '#ffb347', cloud: '#2a0e0a', stars: 0, speed: 160,
+    layers: [
+      { sky: true, depth: .99, yr: [.05, .3], color: 'cloud', alpha: .8, items: { cloud: 1 }, gap: 240, density: .7, size: [16, 34] },
+      { depth: .97, y: .62, ridge: { amp: 60, scale: 400, sharp: true }, mist: .35 },
+      { depth: .9, y: .64, ground: false, items: { volcano: 1 }, gap: 900, density: .9, size: [180, 260] },
+      { depth: .75, y: .68, ridge: { amp: 30, scale: 300, sharp: true }, items: { spire: [1, .7], deadtree: [2, .6] }, gap: 60, density: .5, size: [40, 70], mist: .3 },
+      { depth: .45, y: .78, ridge: { amp: 20, scale: 260 }, items: { deadtree: 3, rock: [2, .3], spire: [1, .6] }, gap: 90, density: .6, size: [90, 170], mist: .15 },
+      { depth: .03, y: .96, ridge: { amp: 14, scale: 160 }, items: { rock: [2, .5], deadtree: [1, 1.6] }, gap: 70, density: .6, size: [30, 70] },
+    ],
+    actors: [],
+    motes: { n: 80, color: '#ffb35a', size: [.6, 1.8], alpha: .85, y: [.3, 1], glow: true, wind: 20, fall: -35 },
+  },
+
+  mars: {
+    name: 'Red Planet', sub: 'blue sunset, sol 812',
+    sky: ['#1a0e0c', '#4a2418', '#8a4a2e', '#c98a5e', '#e8c49a'], horizon: .6,
+    suns: [{ x: .34, y: .52, r: .025, color: '#eef6ff', glow: '#8fb8e0', glowR: 12 },
+           { x: .78, y: .18, r: .008, color: '#d8c8b8', glow: '#a08070', glowR: 3 }],
+    near: '#1a0b08', far: '#b0704e', haze: '#e0a77a', rim: '#ffd0a8', stars: .5, speed: 120,
+    layers: [
+      { depth: .97, y: .6, ridge: { amp: 90, scale: 420, steps: 4 }, mist: .45 },
+      { depth: .85, y: .63, ridge: { amp: 20, scale: 300 }, items: { butte: 2, spire: 1, mesa: 1 }, gap: 260, density: .5, size: [40, 100], mist: .4 },
+      { depth: .6, y: .71, ridge: { amp: 14, scale: 260 }, items: { rock: 1 }, gap: 60, density: .55, size: [8, 22], mist: .2 },
+      { depth: .3, y: .83, ridge: { amp: 12, scale: 260 }, items: { rock: 2, spire: [.3, 3] }, gap: 110, density: .5, size: [20, 50] },
+      { depth: .03, y: .96, ridge: { amp: 12, scale: 160 }, items: { rock: 1 }, gap: 60, density: .6, size: [20, 44] },
+    ],
+    actors: [{ kind: 'rover', layer: 3, pace: .5, every: [30, 60], size: [50, 50] }],
+    motes: { n: 70, color: '#f0c8a0', size: [.5, 1.3], alpha: .35, y: [.3, 1], wind: 50 },
+  },
+
+  alien: {
+    name: 'Xeno Prime', sub: 'ringed-world twilight',
+    sky: ['#05101f', '#0f2a4a', '#1d5a6e', '#3fa38f', '#c8f08f'], horizon: .62,
+    suns: [{ x: .7, y: .3, r: .13, color: '#bfe8d0', glow: '#6fd8b0', glowR: 3, ring: '#e8fff0' },
+           { x: .2, y: .45, r: .02, color: '#ffffff', glow: '#ffd8f0', glowR: 8 }],
+    near: '#060812', far: '#3b5b78', haze: '#9ff0d0', rim: '#c8f08f', accent: '#ff5ad1', stars: .7, speed: 150,
+    layers: [
+      { sky: true, depth: .96, yr: [.3, .5], items: { floater: 1 }, gap: 300, density: .5, size: [16, 36] },
+      { depth: .97, y: .62, ridge: { amp: 160, scale: 260, sharp: true }, mist: .5 },
+      { depth: .82, y: .66, ridge: { amp: 30, scale: 300 }, items: { crystal: 2, stalk: [3, 1.2] }, gap: 30, density: .7, size: [26, 46], mist: .4 },
+      { depth: .55, y: .75, ridge: { amp: 22, scale: 260 }, items: { crystal: 2, stalk: [3, 1.3], rock: [1, .4] }, gap: 60, density: .75, size: [60, 120], mist: .2 },
+      { depth: .03, y: .96, ridge: { amp: 14, scale: 160 }, items: { crystal: 2, stalk: [2, 1.3], grass: 1 }, gap: 55, density: .8, size: [40, 90] },
+    ],
+    actors: [{ kind: 'whale', layer: 0, y: [.15, .3], v: 10, every: [40, 80], size: [30, 50], w: 2.5 }],
+    motes: { n: 60, color: '#ff8ae0', size: [.8, 2], alpha: .8, y: [.3, 1], glow: true, blink: true, wind: 6, fall: -10 },
+  },
+
+  synthwave: {
+    name: 'Outrun', sub: '1986 forever',
+    sky: ['#0b0221', '#2a0845', '#6a0f6b', '#c2185b', '#ff6f61', '#ffb86b'], horizon: .62,
+    suns: [{ x: .5, y: .5, r: .16, color: '#ffd86b', glow: '#ff3d8a', glowR: 3, bands: 8 }],
+    near: '#0b0221', far: '#4a0f6a', haze: '#ff4fa8', rim: '#2de2ff', accent: '#2de2ff', stars: .8, speed: 320,
+    layers: [
+      { depth: .97, y: .62, ridge: { amp: 130, scale: 300, sharp: true }, mist: .2 },
+      { depth: .85, y: .64, ridge: { amp: 60, scale: 260, sharp: true }, mist: .15 },
+      { depth: .3, y: .7, grid: true, items: { palm: 1 }, gap: 380, density: .5, size: [230, 330] },
+    ],
+    actors: [],
+    motes: null,
+  },
+
+  city: {
+    name: 'Night City', sub: 'elevated line', lights: true,
+    sky: ['#05060f', '#0d1230', '#1d2450', '#3b3a6e', '#6b4f7a'], horizon: .66,
+    suns: [{ x: .15, y: .18, r: .03, color: '#f2f0ff', glow: '#9aa0e0', glowR: 6 }],
+    near: '#05060b', far: '#2b2f52', haze: '#6a5c8a', accent: '#ffd38a', stars: .3, speed: 220,
+    layers: [
+      { depth: .95, y: .68, items: { tower: 1 }, gap: 26, density: .9, size: [60, 170], mist: .35 },
+      { depth: .78, y: .74, items: { tower: 1 }, gap: 60, density: .75, size: [100, 260], mist: .3 },
+      { depth: .5, y: .84, items: { tower: 1 }, gap: 130, density: .55, size: [160, 400], mist: .2 },
+      { depth: .12, y: .955, items: { lamp: 1 }, gap: 300, density: 1, jitter: 0, size: [190, 190] },
+    ],
+    actors: [{ kind: 'plane', layer: 0, y: [.1, .3], v: -18, every: [25, 50], size: [8, 12], w: 2 }],
+    motes: null,
+  },
+};
+
+/* ================================================================ ENGINE */
+const cv = document.getElementById('c'), hud = document.getElementById('hud'), picker = document.getElementById('picker');
+c = cv.getContext('2d');
+const names = Object.keys(THEMES), snap = document.createElement('canvas');
+let W, H, DPR, t = 0, last = 0, speedMul = 1, paused = false, fade = 0, tour = false, tourAt = 0;
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let actors = [], motes = [], skyGrad, vignette, grain, bolt = { a: 0 }, uiTimer;
+
+// stable hash noise
+const hash = (i, s) => {
+  let h = Math.imul((i | 0) ^ Math.imul(s | 0, 0x9E3779B1), 0x85EBCA6B);
+  h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+};
+const noise = (x, s) => { const i = floor(x), f = x - i, k = f * f * (3 - 2 * f); return hash(i, s) * (1 - k) + hash(i + 1, s) * k; };
+const fbm = (x, s) => noise(x, s) * .6 + noise(x * 2.3, s + 7) * .28 + noise(x * 5.1, s + 13) * .12;
+const fr = (r, k) => (r * (k * 7.31 + 3.17) + k * .618) % 1; // derive more stable randoms from one
+const lerp = (a, b, f) => a + (b - a) * f;
+const rand = ([a, b]) => lerp(a, b, random());
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, f) => { const A = rgb(a), B = rgb(b); return `rgb(${A.map((v, i) => Math.round(lerp(v, B[i], f)))})`; };
+const rgba = (h, a) => `rgba(${rgb(h)},${a})`;
+
+// drawing helpers used by sprites
+function line(p) { c.beginPath(); c.moveTo(p[0][0], p[0][1]); for (let i = 1; i < p.length; i++) c.lineTo(p[i][0], p[i][1]); c.stroke(); }
+function poly(p) { c.beginPath(); c.moveTo(p[0][0], p[0][1]); for (let i = 1; i < p.length; i++) c.lineTo(p[i][0], p[i][1]); c.fill(); }
+function blob(x, y, rx, ry = rx, a = 0) { c.beginPath(); c.ellipse(x, y, rx, ry, a, 0, TAU); c.fill(); }
+function rect(x, y, w, h) { c.fillRect(x, y, w, h); }
+function withStyle(col, a, fn) { c.save(); c.fillStyle = c.strokeStyle = col; c.globalAlpha *= a; fn(); c.restore(); }
+function glow(x, y, R, a) {
+  withStyle(T.accent, 1, () => { const g = c.globalAlpha; c.globalAlpha = g * max(0, a) * .18; blob(x, y, R * 4); c.globalAlpha = g * max(0, a); blob(x, y, R); });
+}
+
+function ground(L, x) {
+  if (!L.ridge) return L.baseY;
+  let v = min(1, max(0, (fbm((x + L.off) / (L.ridge.scale * u), L.seed) - .22) / .56)); // stretch to 0..1
+  if (L.ridge.sharp) v = 1 - abs(v * 2 - 1);
+  if (L.ridge.steps) v = floor(v * L.ridge.steps) / L.ridge.steps;
+  return L.baseY - v * L.ridge.amp * u;
+}
+
+function setTheme(name, instant) {
+  if (!instant && W) { snap.width = cv.width; snap.height = cv.height; snap.getContext('2d').drawImage(cv, 0, 0); fade = 1; }
+  T = THEMES[name] || desert; T.key = THEMES[name] ? name : 'desert';
+  T.horizon ??= .6; T.suns ??= []; T.actors ??= []; T.speed ??= 200; T.accent ??= T.haze;
+  T.layers.forEach((L, i) => {
+    L.seed = i * 101 + 7; L.off = L.off || 0;
+    L.col = L.color ? T[L.color] || L.color : mix(T.near, T.far, L.depth);
+    L.p = (1 - L.depth) ** 2;
+    L.pick = Object.entries(L.items || {}).map(([k, v]) => Array.isArray(v) ? [k, ...v] : [k, v, 1]);
+    L.total = L.pick.reduce((a, e) => a + e[1], 0);
+    L.mul = max(1, ...L.pick.map(e => e[2]));
+  });
+  T.actors.forEach(d => d.next = t + rand(d.every) * .25);
+  actors = []; bolt.a = 0; tourAt = t;
+  prep();
+  hud.innerHTML = `<b>${T.name.toUpperCase()}</b>${T.sub || ''}`;
+  syncPicker();
+  picker.querySelector('.cur[data-k]:not(.tour):not(.pause)')?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
+  showUI();
+}
+
+function prep() { // anything that depends on size + theme
+  DPR = min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight; u = max(.45, H / 900);
+  cv.width = W * DPR; cv.height = H * DPR;
+  c.setTransform(DPR, 0, 0, DPR, 0, 0); c.lineCap = c.lineJoin = 'round';
+  skyGrad = c.createLinearGradient(0, 0, 0, H * T.horizon);
+  T.sky.forEach((col, i, a) => skyGrad.addColorStop(i / (a.length - 1), col));
+  vignette = c.createRadialGradient(W / 2, H * .55, min(W, H) * .35, W / 2, H / 2, max(W, H) * .8);
+  vignette.addColorStop(0, 'rgba(0,0,0,0)'); vignette.addColorStop(1, 'rgba(0,0,0,.45)');
+  T.layers.forEach(L => L.baseY = L.y * H);
+  const m = T.motes;
+  motes = m ? Array.from({ length: m.n }, () => ({ x: random() * W, y: rand(m.y) * H, d: random(), r: random() })) : [];
+}
+
+function makeGrain() {
+  const g = document.createElement('canvas'); g.width = g.height = 128;
+  const gx = g.getContext('2d'), id = gx.createImageData(128, 128);
+  for (let i = 0; i < id.data.length; i += 4) { const v = random() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; }
+  gx.putImageData(id, 0, 0); return c.createPattern(g, 'repeat');
+}
+
+function drawSky() {
+  c.fillStyle = skyGrad; c.fillRect(0, 0, W, H);
+  if (T.stars) for (let i = 0; i < 220; i++) {
+    const y = hash(i, 2) ** 2 * H * T.horizon, a = T.stars * (1 - y / (H * T.horizon)) * (.55 + .45 * sin(t * (.5 + hash(i, 3) * 3) + i));
+    c.fillStyle = `rgba(255,255,255,${a})`; const s = (.6 + hash(i, 4) * 1.3) * u;
+    c.fillRect(hash(i, 1) * W, y, s, s);
+  }
+  if (T.aurora) {
+    c.save(); c.globalCompositeOperation = 'lighter';
+    T.aurora.forEach((col, i) => {
+      const base = H * (.1 + i * .07), g = c.createLinearGradient(0, base - 80 * u, 0, base + 160 * u);
+      g.addColorStop(0, rgba(col, 0)); g.addColorStop(.35, rgba(col, .22)); g.addColorStop(1, rgba(col, 0));
+      c.fillStyle = g;
+      for (let x = 0; x <= W; x += 5) {
+        const y = base + sin(x * .004 + t * .25 + i * 2) * 40 * u + sin(x * .011 - t * .4 + i) * 14 * u;
+        c.globalAlpha = .55 + .45 * sin(x * .02 + t * .8 + i * 3);
+        c.fillRect(x, y - 60 * u, 5, (110 + 60 * sin(x * .007 + t * .3 + i)) * u);
+      }
+    });
+    c.restore();
+  }
+  for (const b of T.suns) {
+    const x = b.x * W, y = b.y * H, r = b.r * H, g = c.createRadialGradient(x, y, r * .5, x, y, r * b.glowR);
+    g.addColorStop(0, rgba(b.glow, .55)); g.addColorStop(1, rgba(b.glow, 0));
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    c.save();
+    if (b.bands) { // retro sliced sun
+      c.beginPath(); c.rect(x - r, y - r, r * 2, r);
+      for (let i = 0; i < b.bands; i++) { const h = r / b.bands; c.rect(x - r, y + i * h, r * 2, h * (1 - (i + 1) / (b.bands + 1) * .9)); }
+      c.clip();
+    }
+    c.fillStyle = b.color; blob(x, y, r); c.restore();
+    if (b.ring) { c.strokeStyle = rgba(b.ring, .6); c.lineWidth = r * .08; c.beginPath(); c.ellipse(x, y, r * 1.9, r * .45, -.3, 0, TAU); c.stroke(); }
+  }
+  if (T.rays) {
+    c.save(); c.globalCompositeOperation = 'lighter';
+    for (let k = 0; k < 7; k++) {
+      const x0 = (hash(k, 9) * 1.4 - .3) * W + sin(t * .15 + k) * 60 * u, w = (30 + hash(k, 8) * 90) * u;
+      const g = c.createLinearGradient(0, 0, 0, H * .85);
+      g.addColorStop(0, rgba(T.rays, .14 * (.6 + .4 * sin(t * .4 + k * 2)))); g.addColorStop(1, rgba(T.rays, 0));
+      c.fillStyle = g; poly([[x0, 0], [x0 + w, 0], [x0 + w + H * .35, H * .85], [x0 + H * .35, H * .85]]);
+    }
+    c.restore();
+  }
+  if (bolt.a > 0) {
+    c.fillStyle = `rgba(220,230,255,${bolt.a * .25})`; c.fillRect(0, 0, W, H);
+    c.strokeStyle = `rgba(240,245,255,${bolt.a})`; c.lineWidth = 2 * u;
+    const p = [[bolt.x, 0]];
+    for (let k = 1; k <= 12; k++) p.push([p[k - 1][0] + (hash(k, bolt.s) - .5) * 60 * u, k / 12 * H * T.horizon * .95]);
+    line(p);
+  }
+}
+
+function drawLayer(L, li) {
+  c.fillStyle = c.strokeStyle = L.col; c.globalAlpha = L.alpha ?? 1;
+  if (!L.sky && L.ground !== false) {
+    const pts = [];
+    for (let x = -8; x <= W + 8; x += 6) pts.push([x, ground(L, x)]);
+    poly([[-8, H], ...pts, [W + 8, H]]);
+    if (T.rim) withStyle(rgba(T.rim, .35 * L.depth), 1, () => { c.lineWidth = 1.2; line(pts); });
+  }
+  if (L.water) withStyle(T.haze, 1, () => { // shimmering glints on a water band
+    const span = W + 200, band = L.water * H;
+    for (let k = 0; k < 90; k++) {
+      const f = hash(k, 51) ** 1.6, x = ((hash(k, 50) * span - L.off * (1 + f * 4)) % span + span) % span - 100;
+      c.globalAlpha = max(0, sin(t * 1.5 + k * 1.7)) * .55;
+      rect(x, L.baseY + f * band, (4 + hash(k, 52) * 22) * u * (.4 + f), max(1, u * (.6 + f)));
+    }
+  });
+  if (L.grid) withStyle(T.accent, .55, () => { // neon perspective floor
+    c.globalCompositeOperation = 'lighter'; c.lineWidth = max(1, u * 1.2);
+    for (let k = 1; k <= 14; k++) { const y = L.baseY + (H - L.baseY) * (k / 14) ** 2; line([[0, y], [W, y]]); }
+    const g = 80 * u, o = L.off % g;
+    for (let x = -W - o; x < W * 2; x += g) line([[x, L.baseY], [W / 2 + (x - W / 2) * 3.5, H]]);
+    c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1; c.fillStyle = L.col; rect(0, L.baseY - 1, W, 2);
+  });
+  if (L.total) {
+    const gap = L.gap * u, m = L.size[1] * u * L.mul * 3, jit = L.jitter ?? .8;
+    let prev = null;
+    for (let i = floor((L.off - m) / gap); i <= (L.off + W + m) / gap; i++) {
+      if (hash(i, L.seed + 1) > L.density) { prev = null; continue; }
+      const x = (i + (hash(i, L.seed + 2) - .5) * jit) * gap - L.off;
+      let k = hash(i, L.seed + 3) * L.total, e = L.pick[0];
+      for (e of L.pick) if ((k -= e[1]) < 0) break;
+      const s = lerp(L.size[0], L.size[1], hash(i, L.seed + 4)) * u * e[2];
+      const y = L.sky ? lerp(L.yr[0], L.yr[1], hash(i, L.seed + 6)) * H : ground(L, x);
+      const a = SPRITES[e[0]](x, y, s, hash(i, L.seed + 5), t);
+      if (a && L.wires) {
+        if (prev) { c.lineWidth = max(.8, u * .9); prev.forEach((p, j) => a[j] && wire(p, a[j])); }
+        prev = a;
+      }
+    }
+  }
+  for (const a of actors) if (a.li === li) SPRITES[a.d.kind](a.x, a.y ?? ground(L, a.x) + a.dy, a.s, a.r, t + a.r * 50);
+  c.globalAlpha = 1;
+  if (L.mist) {
+    const top = L.baseY - (L.ridge ? L.ridge.amp : 0) * u - 90 * u, g = c.createLinearGradient(0, top, 0, L.baseY);
+    g.addColorStop(0, rgba(T.haze, 0)); g.addColorStop(1, rgba(T.haze, L.mist));
+    c.fillStyle = g; c.fillRect(0, top, W, L.baseY - top);
+    c.fillStyle = rgba(T.haze, L.mist); c.fillRect(0, L.baseY, W, H - L.baseY);
+  }
+}
+
+function wire(a, b) {
+  const sag = abs(b[0] - a[0]) * .07;
+  c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + sag, b[0], b[1]); c.stroke();
+}
+
+function step(dt) {
+  t += dt;
+  const v = T.speed * u * speedMul;
+  for (const L of T.layers) L.off += v * L.p * dt;
+  for (const d of T.actors) if (t >= d.next) {
+    d.next = t + rand(d.every);
+    const li = d.layer, L = T.layers[li], n = d.herd ? Math.round(rand(d.herd)) : 1;
+    const vs = d.v != null ? d.v * u : -T.speed * u * L.p * (1 - d.pace), dir = vs < 0 ? 1 : -1;
+    const y0 = d.y && rand(d.y) * H;
+    for (let k = 0; k < n; k++) {
+      const s = rand(d.size) * u, mg = (d.w || 2) * s, gap = k * s * (d.spacing || 2) * (.6 + random() * .8);
+      actors.push({ d, li, s, r: random(), vs, mg, x: dir > 0 ? W + mg + gap : -mg - gap,
+        y: d.y && y0 + (k ? (random() - .5) * s * 6 : 0), dy: d.dy ? rand(d.dy) * H : 0 });
+    }
+  }
+  actors = actors.filter(a => { a.x += a.vs * speedMul * dt; return a.x > -a.mg * 1.5 - W * .5 && a.x < W * 1.5 + a.mg * 1.5; });
+  const m = T.motes;
+  if (m) for (const p of motes) {
+    p.x -= (v * (.05 + p.d * .6) + m.wind * u) * dt;
+    p.y += ((m.fall || 0) * (.6 + p.d * .8) * u + sin(t * .8 + p.r * 30) * 8 * u) * dt;
+    if (p.x < -20) { p.x += W + 40; p.y = rand(m.y) * H; }
+    if (p.y > H + 20) { p.y = -20; p.x = random() * (W + 200); }
+    if (p.y < -20) { p.y = H + 20; p.x = random() * (W + 200); }
+  }
+  if (T.lightning && random() < dt * .18) bolt = { a: 1, x: random() * W, s: random() * 1e6 | 0 };
+  if (bolt.a > 0) bolt.a = max(0, bolt.a - dt * 2.5) * (random() < .1 ? .3 : 1);
+  if (tour && t - tourAt > 30) cycle(1);
+}
+
+function drawMotes() {
+  const m = T.motes; if (!m) return;
+  c.save(); if (m.glow) c.globalCompositeOperation = 'lighter';
+  const cols = [].concat(m.color);
+  for (const p of motes) {
+    const a = m.alpha * (m.blink ? max(0, sin(t * 1.3 + p.r * 40)) ** 3 : .5 + .5 * p.d);
+    if (a < .01) continue;
+    const R = lerp(m.size[0], m.size[1], p.d) * u;
+    c.fillStyle = c.strokeStyle = cols[p.r * cols.length | 0]; c.globalAlpha = a;
+    if (m.shape === 'leaf') blob(p.x, p.y, R * 2, R * .9, t * (1 + p.r * 2) + p.r * 9);
+    else if (m.shape === 'rain') { c.lineWidth = R; line([[p.x, p.y], [p.x - m.wind * .02 * u, p.y + 16 * u * (.5 + p.d)]]); }
+    else if (m.shape === 'bubble') { c.lineWidth = max(.8, R * .3); c.beginPath(); c.arc(p.x, p.y, R, 0, TAU); c.stroke(); }
+    else { if (m.glow) { c.globalAlpha = a * .15; blob(p.x, p.y, R * 5); c.globalAlpha = a; } blob(p.x, p.y, R); }
+  }
+  c.restore();
+}
+
+function frame(now) {
+  const dt = min(.05, (now - last) / 1000 || 0); last = now;
+  if (!paused) step(dt);
+  drawSky();
+  T.layers.forEach(drawLayer);
+  drawMotes();
+  if (bolt.a > 0) { c.fillStyle = `rgba(220,230,255,${bolt.a * .08})`; c.fillRect(0, 0, W, H); }
+  c.save(); c.globalCompositeOperation = 'overlay'; c.globalAlpha = .07; c.fillStyle = grain;
+  const ox = paused ? 0 : random() * 128, oy = paused ? 0 : random() * 128; // still grain when paused c.translate(ox, oy); c.fillRect(-ox, -oy, W, H); c.restore();
+  c.fillStyle = vignette; c.fillRect(0, 0, W, H);
+  if (fade > 0) { // crossfade from a snapshot of the previous theme
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = fade; c.drawImage(snap, 0, 0, cv.width, cv.height); c.restore();
+    fade -= dt * 1.2;
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---- picker: one CSS-painted mini scene per theme, generated from its palette
+function buildPicker() {
+  const pauseBtn = `<button class="tour pause" data-k="pause" aria-label="Pause animation (space)" title="Pause (space)"><i aria-hidden="true">❚❚</i><span>pause</span></button>`;
+  const tourBtn = `<button class="tour" data-k="tour" aria-label="Tour: auto-advance every 30 seconds (T)" title="Tour: auto-advance every 30s (T)"><i aria-hidden="true">▶</i><span>tour</span></button>`;
+  picker.innerHTML = pauseBtn + tourBtn + names.map(k => {
+    const th = THEMES[k], s = th.suns?.[0], hz = (th.horizon ?? .6) * 100;
+    const sun = s ? `radial-gradient(circle at ${s.x * 100}% ${s.y * 100}%, ${s.color} 0 ${s.r * 60}px, ${rgba(s.glow, .5)} ${s.r * 60 + 1}px, transparent ${s.r * 60 * 3}px),` : '';
+    const land = `linear-gradient(transparent ${hz - 4}%, ${mix(th.near, th.far, .9)} ${hz - 4}% ${hz + 8}%, ${mix(th.near, th.far, .5)} ${hz + 8}% ${hz + 20}%, ${th.near} ${hz + 20}%)`;
+    return `<button data-k="${k}" title="${th.name}: ${th.sub || ''}"><i aria-hidden="true" style="background:${sun}${land},linear-gradient(${th.sky.join(',')})"></i><span>${th.name}</span></button>`;
+  }).join('');
+  picker.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.k === 'tour') { tour = !tour; tourAt = t; syncPicker(); }
+    else if (b.dataset.k === 'pause') { paused = !paused; syncPicker(); }
+    else setTheme(b.dataset.k);
+  });
+  picker.addEventListener('wheel', e => { picker.scrollLeft += e.deltaY + e.deltaX; e.preventDefault(); }, { passive: false });
+}
+function syncPicker() {
+  for (const b of picker.children) {
+    const k = b.dataset.k, on = k === 'tour' ? tour : k === 'pause' ? paused : k === T.key;
+    b.classList.toggle('cur', on); b.setAttribute('aria-pressed', on);
+  }
+}
+const embedded = window.self !== window.top; // gallery preview: keep the controls out of the thumbnail
+function showUI() {
+  if (embedded) return;
+  hud.classList.add('on'); picker.classList.add('on'); clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => { if (!picker.matches(':hover')) { hud.classList.remove('on'); picker.classList.remove('on'); } }, 3000);
+}
+
+// ---- input
+const cycle = d => setTheme(names[(names.indexOf(T.key) + d + names.length) % names.length]);
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') cycle(1); else if (e.key === 'ArrowLeft') cycle(-1);
+  else if (e.key === 'ArrowUp') speedMul = min(6, speedMul * 1.3);
+  else if (e.key === 'ArrowDown') speedMul = max(.1, speedMul / 1.3);
+  else if (e.key === ' ' && !e.target.closest?.('button')) { paused = !paused; syncPicker(); }
+  else if (e.key === 't' || e.key === 'T') { tour = !tour; tourAt = t; syncPicker(); }
+  else { if (e.key === 'Tab') showUI(); return; }
+  showUI();
+  e.preventDefault();
+});
+cv.addEventListener('click', () => cycle(1));
+addEventListener('mousemove', showUI);
+addEventListener('pointerdown', showUI); // touch screens have no mousemove
+picker.addEventListener('focusin', showUI);
+picker.addEventListener('mouseleave', showUI);
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(prep, 80); });
+
+const q = new URLSearchParams(location.search);
+grain = makeGrain();
+buildPicker();
+tour = q.has('tour');
+paused = reduceMotion && !tour; // reduced motion: start on a still frame; the pause button resumes
+setTheme(q.get('theme') || 'desert', true);
+for (let i = 0; i < (+q.get('t') || 0) * 20; i++) step(.05); // ?t=30 fast-forwards (handy for screenshots)
+window.DRIVEBY = { THEMES, SPRITES, set: setTheme };
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

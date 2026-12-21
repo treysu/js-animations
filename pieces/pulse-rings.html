@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Pulse Rings
+category: loader
+tag: micro-loader
+desc: Three CSS-only concentric rings pulsing outward, staggered via animation-delay.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pulse Rings</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0e14; display: flex; align-items: center; justify-content: center; }
+  .pulse-wrap { position: relative; width: 140px; height: 140px; }
+  .ring {
+    position: absolute; inset: 0; margin: auto;
+    width: 24px; height: 24px; border-radius: 50%;
+    border: 2px solid #5eead4;
+    transform: scale(0.3);
+    opacity: 0.9;
+    animation: pulse 3s cubic-bezier(0.2, 0.6, 0.4, 1) infinite;
+  }
+  .ring:nth-child(2) { animation-delay: 1s; }
+  .ring:nth-child(3) { animation-delay: 2s; }
+
+  /* 0%->100% returns to the exact starting transform/opacity, so three
+     rings staggered by a third of the cycle read as one continuous pulse
+     with no visible reset. */
+  @keyframes pulse {
+    0%   { transform: scale(0.3); opacity: 0.9; }
+    100% { transform: scale(4.5); opacity: 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ring { animation-play-state: paused; }
+  }
+</style>
+</head>
+<body>
+  <div class="pulse-wrap">
+    <div class="ring"></div>
+    <div class="ring"></div>
+    <div class="ring"></div>
+  </div>
+</body>
+</html>

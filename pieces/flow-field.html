@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Flow Field
+category: screensaver
+tag: generative
+desc: A grid of line segments whose angle comes from layered sin/cos of position and time. Seamless 24s loop.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Flow Field</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04060a; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const L = 24; // seconds — full seamless loop period
+  const TWO_PI = Math.PI * 2;
+  const HZ = TWO_PI / L;
+  const CELL = 28;
+
+  let dpr = Math.max(1, window.devicePixelRatio || 1);
+  let w, h, cols, rows;
+
+  function resize() {
+    w = window.innerWidth;
+    h = window.innerHeight;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cols = Math.ceil(w / CELL) + 1;
+    rows = Math.ceil(h / CELL) + 1;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function render(t) {
+    ctx.fillStyle = 'rgba(4, 6, 10, 0.08)'; // low-alpha trail instead of clearRect
+    ctx.fillRect(0, 0, w, h);
+
+    for (let yi = 0; yi < rows; yi++) {
+      for (let xi = 0; xi < cols; xi++) {
+        const x = xi * CELL, y = yi * CELL;
+        // Every time term here is HZ*t or HZ*t*2 -- both share period L, so
+        // the entire field returns to an identical state every L seconds.
+        const angle = Math.sin(x * 0.015 + Math.cos(y * 0.02) + HZ * t) * Math.PI
+                    + Math.cos(y * 0.018 - HZ * t * 2) * 0.6;
+        const len = CELL * 0.45;
+        const dx = Math.cos(angle) * len, dy = Math.sin(angle) * len;
+        const hue = 170 + 40 * Math.sin(HZ * t + xi * 0.3 + yi * 0.2);
+
+        ctx.strokeStyle = `hsla(${hue}, 70%, 65%, 0.55)`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(x - dx / 2, y - dy / 2);
+        ctx.lineTo(x + dx / 2, y + dy / 2);
+        ctx.stroke();
+      }
+    }
+  }
+
+  let rafId = null;
+  let startTime = null;
+
+  function frame(now) {
+    if (startTime === null) startTime = now;
+    const t = ((now - startTime) / 1000) % L;
+    render(t);
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    if (rafId === null) rafId = requestAnimationFrame(frame);
+  }
+  function stop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stop();
+    else if (!reduceMotion) start();
+  });
+
+  if (reduceMotion) {
+    render(0);
+  } else {
+    start();
+  }
+})();
+</script>
+</body>
+</html>

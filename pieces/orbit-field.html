@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<!-- gallery:
+title: Orbit Field
+category: screensaver
+tag: generative
+desc: Particle clusters orbiting fixed centers with breathing radii, low-alpha trail fill. Seamless 20s loop.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Orbit Field</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05040a; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const L = 20; // seconds — full seamless loop period
+  const TWO_PI = Math.PI * 2;
+  const BASE_HZ = TWO_PI / L;
+  const COLORS = ['#8b7cf6', '#5eead4', '#f472b6'];
+
+  let dpr = Math.max(1, window.devicePixelRatio || 1);
+  let w, h, cx, cy;
+
+  function resize() {
+    w = window.innerWidth;
+    h = window.innerHeight;
+    cx = w / 2;
+    cy = h / 2;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Seeded once — never mutated per-frame, so render is a pure function of t.
+  const CENTERS = 4;
+  const PER_CENTER = 30;
+  const particles = [];
+  for (let ci = 0; ci < CENTERS; ci++) {
+    const angleAround = (ci / CENTERS) * TWO_PI + 0.3;
+    const centerDist = 0.28; // fraction of min(w,h)
+    for (let i = 0; i < PER_CENTER; i++) {
+      particles.push({
+        centerAngle: angleAround,
+        centerDist,
+        angle0: Math.random() * TWO_PI,
+        // Integer speed/wobble multiples of BASE_HZ guarantee the whole
+        // scene realigns exactly every L seconds — the actual loop trick.
+        speedK: 1 + (i % 3),
+        radius: 40 + Math.random() * 140,
+        wobbleM: 1 + (i % 2),
+        wobbleAmp: 8 + Math.random() * 18,
+        size: 1 + Math.random() * 2,
+        color: COLORS[i % COLORS.length],
+      });
+    }
+  }
+
+  function render(t) {
+    const scale = Math.min(w, h);
+    ctx.fillStyle = 'rgba(5, 4, 10, 0.15)'; // low-alpha trail instead of clearRect
+    ctx.fillRect(0, 0, w, h);
+
+    for (const p of particles) {
+      const ccx = cx + Math.cos(p.centerAngle) * scale * p.centerDist;
+      const ccy = cy + Math.sin(p.centerAngle) * scale * p.centerDist;
+      const angle = p.angle0 + p.speedK * BASE_HZ * t;
+      const r = p.radius + p.wobbleAmp * Math.sin(p.wobbleM * BASE_HZ * t);
+      const x = ccx + Math.cos(angle) * r;
+      const y = ccy + Math.sin(angle) * r;
+
+      ctx.beginPath();
+      ctx.arc(x, y, p.size, 0, TWO_PI);
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(angle);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  let rafId = null;
+  let startTime = null;
+
+  function frame(now) {
+    if (startTime === null) startTime = now;
+    const t = ((now - startTime) / 1000) % L;
+    render(t);
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    if (rafId === null) rafId = requestAnimationFrame(frame);
+  }
+  function stop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stop();
+    else if (!reduceMotion) start();
+  });
+
+  if (reduceMotion) {
+    render(0); // freeze on frame one
+  } else {
+    start();
+  }
+})();
+</script>
+</body>
+</html>

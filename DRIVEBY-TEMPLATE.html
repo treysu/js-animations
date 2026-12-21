@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<!--
+  Drive-by scroller template.
+
+  Reference implementation: pieces/forest.html (pine layers + fog band).
+
+  To make a new scene:
+    1. Copy this file into pieces/<name>.html
+    2. Add the gallery metadata comment build-gallery.js expects, right
+       after <!DOCTYPE html>, e.g.:
+         <!- gallery:
+         title: Your Title
+         category: screensaver
+         tag: generative
+         desc: One sentence for the gallery card.
+         ->
+    3. Edit the SCENE object and draw function(s) below. Leave the ENGINE
+       section alone — it's shared, scene-agnostic plumbing.
+    4. Run `node build-gallery.js` from the project root.
+
+  SCENE field reference:
+    sky.top / sky.bottom   — vertical gradient for the background.
+    itemRange              — [start, end] world index shared by all layers;
+                              wider = more items generated per layer.
+    layers[]               — back-to-front parallax bands. Each has:
+      color                — passed to your draw function.
+      spread                — px between item slots along the world axis.
+      height: [min, max]    — item height rolled per-item (px, pre-scale).
+      scale                 — multiplies the rolled height (layer-wide size).
+      speed                 — px/s this layer scrolls at (front layers faster).
+      baseYFrac             — ground line as a fraction of canvas height.
+      salt                  — distinct int per layer so item placement/height
+                              rolls don't repeat across layers.
+      draw(ctx,x,baseY,h,color) — draws one item; x/baseY are already
+                              pixel-space and world-wrapped, h is that
+                              item's rolled height.
+      ground                — true to paint a thin baseline strip under
+                              the layer (ground/horizon line), else omit.
+    atmosphere[]            — optional wavy translucent bands (fog, haze,
+                              dust) rendered in order, screen-blended over
+                              everything. Omit the array entirely (leave it
+                              []) if the scene doesn't need one. Each band:
+      phase, speed, wind, freq, alpha — motion/appearance knobs.
+      yCenterFrac / thicknessFrac / ampTopFrac / ampBottomFrac — geometry
+                              as fractions of canvas height.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Drive-By Scroller Template</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    #bg-canvas {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="bg-canvas" aria-hidden="true"></canvas>
+
+  <script>
+    (() => {
+      'use strict';
+
+      // ============================================================
+      // SCENE — edit this section (and add draw functions) per scene.
+      // The placeholder below draws plain silhouette blocks so the
+      // template runs and shows motion out of the box.
+      // ============================================================
+      const SCENE = {
+        sky: { top: '#1f2a2f', bottom: '#182126' },
+        itemRange: [-80, 80],
+        layers: [
+          { color: '#223238', spread:  90, height: [40,  70], scale: 0.80, speed:  5, baseYFrac: 0.78, salt: 303, draw: drawBlock, ground: true },
+          { color: '#1b2a2f', spread: 130, height: [60, 100], scale: 0.90, speed:  9, baseYFrac: 0.84, salt: 202, draw: drawBlock, ground: true },
+          { color: '#142125', spread: 170, height: [80, 130], scale: 1.00, speed: 14, baseYFrac: 0.90, salt: 101, draw: drawBlock, ground: true },
+        ],
+        atmosphere: [
+          // Delete this entry entirely for a clear-sky scene.
+          { phase: Math.random() * Math.PI * 2, speed: 0.3, wind: 8, freq: 1.1, alpha: 0.10,
+            yCenterFrac: 0.80, thicknessFrac: 0.18, ampTopFrac: 0.04, ampBottomFrac: 0.05 },
+        ],
+      };
+
+      // Replace with your own silhouette (tree, cactus, building, wave...).
+      // Signature must stay (ctx, x, baseY, h, color) — x/baseY are already
+      // pixel-space and world-wrapped for you.
+      function drawBlock(ctx, x, baseY, h, color) {
+        ctx.fillStyle = color;
+        const w = h * 0.6;
+        ctx.fillRect(x - w / 2, baseY - h, w, h);
+      }
+
+      // ============================================================
+      // ENGINE — generic driver for any drive-by scene. Shouldn't need
+      // to change when adding a new scene; edit SCENE above instead.
+      // ============================================================
+      const canvas = document.getElementById('bg-canvas');
+      const ctx = canvas.getContext('2d');
+      const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1)); // frozen for the session
+
+      function mulberry32(seed) {
+        return function () {
+          seed = (seed + 0x6D2B79F5) | 0;
+          let t = seed;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+      function seeded(index, salt) {
+        let h = (index * 374761393 + salt * 668265263) | 0;
+        h ^= h >>> 13; h = (h * 1274126177) | 0;
+        return mulberry32(h >>> 0)();
+      }
+
+      let W = 0, H = 0;
+
+      function buildLayerItems() {
+        const [iStart, iEnd] = SCENE.itemRange;
+        for (const layer of SCENE.layers) {
+          const items = [];
+          for (let i = iStart; i <= iEnd; i++) {
+            const jx = (seeded(i, layer.salt) - 0.5) * 36; // ±18px jitter
+            const r  = seeded(i * 7, layer.salt + 17);
+            const h  = (layer.height[0] + r * (layer.height[1] - layer.height[0])) * layer.scale;
+            items.push({ x: i * layer.spread + jx, h });
+          }
+          layer.items = items;
+          layer.worldWidth = (iEnd - iStart + 1) * layer.spread;
+          layer.offset = 0;
+        }
+      }
+
+      let lastW = -1, lastH = -1, resizeTimer = null;
+
+      function doResize(force) {
+        const newW = Math.floor(window.innerWidth);
+        const newH = Math.floor(window.innerHeight);
+        if (!force && Math.abs(newW - lastW) === 0 && Math.abs(newH - lastH) < 4) return; // ignore micro jiggles
+        lastW = newW; lastH = newH; W = newW; H = newH;
+
+        canvas.width  = W * DPR;
+        canvas.height = H * DPR;
+        canvas.style.width  = W + 'px';
+        canvas.style.height = H + 'px';
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+        for (const layer of SCENE.layers) layer.baseY = Math.round(H * layer.baseYFrac);
+        for (const band of SCENE.atmosphere) {
+          band.y         = Math.round(H * band.yCenterFrac);
+          band.thickness = Math.round(H * band.thicknessFrac);
+          band.ampTop    = Math.round(H * band.ampTopFrac);
+          band.ampBottom = Math.round(H * band.ampBottomFrac);
+        }
+      }
+
+      window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => doResize(false), 50);
+      });
+
+      function drawSky() {
+        const g = ctx.createLinearGradient(0, 0, 0, H);
+        g.addColorStop(0, SCENE.sky.top);
+        g.addColorStop(1, SCENE.sky.bottom);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      function drawLayers(dt) {
+        for (const layer of SCENE.layers) {
+          layer.offset = (layer.offset + layer.speed * dt) % layer.worldWidth;
+          const shift = -layer.offset;
+          for (const item of layer.items) {
+            let x = item.x + shift;
+            while (x > W + layer.spread) x -= layer.worldWidth;
+            while (x < -2 * layer.spread) x += layer.worldWidth;
+            layer.draw(ctx, x, layer.baseY, item.h, layer.color);
+          }
+          if (layer.ground) {
+            ctx.fillStyle = layer.color;
+            ctx.fillRect(0, layer.baseY, W, 3);
+          }
+        }
+      }
+
+      function drawAtmosphere(dt) {
+        const t = performance.now() / 1000;
+        for (const band of SCENE.atmosphere) {
+          band.phase += band.speed * dt;
+          ctx.save();
+          ctx.globalCompositeOperation = 'screen';
+          const xStep = 24;
+          const windShift = (t * band.wind) % (W + 200);
+          const halfT = band.thickness / 2;
+          const k = (Math.PI * 2 * band.freq) / W;
+          ctx.beginPath();
+          for (let x = -100; x <= W + 100; x += xStep) {
+            const yTop = band.y - halfT + Math.sin(k * (x + windShift) + band.phase) * band.ampTop;
+            x === -100 ? ctx.moveTo(x, yTop) : ctx.lineTo(x, yTop);
+          }
+          for (let x = W + 100; x >= -100; x -= xStep) {
+            const yBot = band.y + halfT + Math.sin(k * (x + windShift) + band.phase + Math.PI * 0.35) * band.ampBottom;
+            ctx.lineTo(x, yBot);
+          }
+          ctx.closePath();
+          const g = ctx.createLinearGradient(0, band.y - halfT - band.ampTop, 0, band.y + halfT + band.ampBottom);
+          g.addColorStop(0.00, 'rgba(255,255,255,0.00)');
+          g.addColorStop(0.20, `rgba(255,255,255,${band.alpha * 0.4})`);
+          g.addColorStop(0.50, `rgba(255,255,255,${band.alpha})`);
+          g.addColorStop(0.80, `rgba(255,255,255,${band.alpha * 0.4})`);
+          g.addColorStop(1.00, 'rgba(255,255,255,0.00)');
+          ctx.fillStyle = g;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // Prevent duplicate loops (in case script is injected twice)
+      if (window.__DRIVEBY_ANIMATING) return;
+      window.__DRIVEBY_ANIMATING = true;
+      let running = true;
+
+      document.addEventListener('visibilitychange', () => {
+        running = !document.hidden;
+        if (running) requestAnimationFrame(frame);
+      });
+
+      let lastTs = 0;
+
+      function frame(ts) {
+        if (!running) return;
+        if (!lastTs) lastTs = ts;
+        const dt = Math.min(0.05, (ts - lastTs) / 1000);
+        lastTs = ts;
+        drawSky();
+        drawLayers(dt);
+        drawAtmosphere(dt);
+        requestAnimationFrame(frame);
+      }
+
+      // init
+      buildLayerItems();
+      doResize(true);
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
